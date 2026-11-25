@@ -349,17 +349,33 @@ def _popen_argv(argv: list[str]) -> list[str]:
     return argv
 
 
-def open_file_in_editor(path: str, line: int | None = None) -> dict:
+def open_file_in_editor(path: str, line: int | None = None,
+                         allowed_root: str | Path | None = None) -> dict:
     """Open ``path`` at ``line`` in a real editor when one is available.
 
     Order: ``TRACE_EDITOR`` (a user command template such as
     ``code --goto {path}:{line}``), then common editors on PATH, then the OS
     default handler. Returns {ok, ...} and never claims a line jump that did
     not happen: the fallback's note is explicit about the limitation.
+
+    When ``allowed_root`` is provided, the target must resolve inside that
+    directory.
     """
-    p = Path(path)
+    try:
+        p = Path(path).resolve()
+    except Exception:
+        return {"ok": False, "error": f"Invalid path: {path}", "status": 400}
+    if allowed_root is not None:
+        try:
+            root = Path(allowed_root).resolve()
+            p.relative_to(root)
+        except Exception:
+            return {"ok": False, "error": "Path is outside the allowed project root.",
+                    "status": 403}
     if not p.exists():
-        return {"ok": False, "error": f"File not found: {path}"}
+        return {"ok": False, "error": f"File not found: {path}", "status": 404}
+    if p.is_dir():
+        return {"ok": False, "error": f"Path is a directory: {path}", "status": 400}
     line = int(line) if line is not None and int(line) > 0 else None
 
     # 1. Explicit user override. shlex-split (no shell), placeholders
@@ -422,27 +438,85 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             pass
 
         # -- helpers ------------------------------------------------------
+        def _trusted_request(self) -> bool:
+            """Reject cross-origin browser requests and non-loopback hosts.
+
+            The backend is loopback-only, but browsers can still reach loopback
+            services; require a loopback Host and refuse unexpected Origin
+            values so a malicious page cannot drive the API cross-site.
+            """
+            expected_port = str(config.bind_port)
+            allowed_hosts = {
+                f"127.0.0.1:{expected_port}",
+                f"localhost:{expected_port}",
+                f"[::1]:{expected_port}",
+            }
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in allowed_hosts:
+                self._send_json(error_envelope(
+                    "forbidden", "Request host is not allowed."), 403)
+                return False
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return True
+            origin = origin.strip()
+            if not origin:
+                return True
+            try:
+                parsed_origin = urllib.parse.urlsplit(origin)
+            except ValueError:
+                self._send_json(error_envelope(
+                    "forbidden", "Cross-origin requests are not allowed."), 403)
+                return False
+            origin_host = (parsed_origin.hostname or "").lower()
+            allowed_origin_hosts = {"127.0.0.1", "localhost", "::1"}
+            port = parsed_origin.port
+            if (parsed_origin.scheme not in ("http", "https")
+                    or origin_host not in allowed_origin_hosts
+                    or port != config.bind_port):
+                self._send_json(error_envelope(
+                    "forbidden", "Cross-origin requests are not allowed."), 403)
+                return False
+            return True
+
         def _send_json(self, obj: dict | list, status: int = 200):
             body = json.dumps(obj).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(body)
 
-        def _read_json(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
-            if length <= 0:
+        def _read_json(self) -> dict | None:
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None:
                 return {}
-            raw = self.rfile.read(length)
+            try:
+                length = int(raw_len)
+            except ValueError:
+                self._send_json(error_envelope("bad_request", "Invalid Content-Length"), 400)
+                return None
+            if length < 0:
+                self._send_json(error_envelope("bad_request", "Invalid Content-Length"), 400)
+                return None
+            if length == 0:
+                return {}
+            if length > 1024 * 1024:
+                self._send_json(error_envelope("payload_too_large", "Request body too large"), 413)
+                return None
+            try:
+                raw = self.rfile.read(length)
+            except Exception:
+                self._send_json(error_envelope("bad_request", "Could not read request body"), 400)
+                return None
             try:
                 data = json.loads(raw.decode("utf-8", "replace"))
-                return data if isinstance(data, dict) else {}
             except json.JSONDecodeError:
-                return {}
+                self._send_json(error_envelope("bad_request", "Request body must be valid JSON"), 400)
+                return None
+            return data if isinstance(data, dict) else {}
 
-        def _history_list(self, query: str) -> dict:
+        def _history_list(self, query: str) -> dict | None:
             """GET /api/v1/investigations?limit=N&q=… — newest-first summaries.
 
             ``limit`` is also the search depth: a ``q`` filter scans at least
@@ -451,14 +525,17 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             """
             limit = 50
             needle = ""
-            try:
-                params = urllib.parse.parse_qs(query)
-                raw = params.get("limit", [""])[0]
-                needle = params.get("q", [""])[0].strip().lower()
-                if raw:
+            params = urllib.parse.parse_qs(query)
+            raw = params.get("limit", [""])[0]
+            needle = params.get("q", [""])[0].strip().lower()
+            if raw:
+                try:
                     limit = int(raw)
-            except ValueError:
-                limit = 50  # a bogus limit must never break the listing
+                except ValueError:
+                    self._send_json(error_envelope(
+                        "bad_request", "limit must be an integer"), 400)
+                    return None
+            limit = max(1, min(5000, limit))
             depth = max(500, limit) if needle else limit
             entries = store.list_history(depth)
             if needle:
@@ -480,6 +557,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             either way; 400 only for an invalid request body).
             """
             data = self._read_json()
+            if data is None:
+                return
 
             def field(name: str, fallback: str) -> str:
                 """An ABSENT body field falls back to the running config; an
@@ -494,10 +573,11 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             if provider not in ("ollama", "openai-compatible") or not model:
                 return self._send_json(
                     error_envelope("bad_request", "Choose a provider and model."), 400)
-            if provider == "openai-compatible" \
-                    and not api_base.startswith(("http://", "https://")):
-                return self._send_json(
-                    error_envelope("bad_request", "API base must be an http(s) URL."), 400)
+            if provider == "openai-compatible":
+                problem = TraceConfig._validate_http_url(
+                    "api_base", api_base, require_v1_base=True)
+                if problem:
+                    return self._send_json(error_envelope("bad_request", problem), 400)
             probe_cfg = dataclasses.replace(
                 config, provider=provider, ollama_model=model,
                 api_base=api_base or None, ollama_api_key=api_key or None,
@@ -513,6 +593,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
 
         # -- routes -------------------------------------------------------
         def do_GET(self):
+            if not self._trusted_request():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path == "/api/v1/health":
@@ -521,7 +603,10 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             if path == "/api/v1/config":
                 return self._send_json(config.redacted())
             if path == "/api/v1/investigations":
-                return self._send_json(self._history_list(parsed.query))
+                listing = self._history_list(parsed.query)
+                if listing is None:
+                    return
+                return self._send_json(listing)
             parts = path.split("/")
             # /api/v1/investigations/{id}[/events]
             if len(parts) == 5 and parts[1:4] == ["api", "v1", "investigations"]:
@@ -554,7 +639,6 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             try:
                 while True:
@@ -582,20 +666,27 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                     pass
 
         def do_POST(self):
+            if not self._trusted_request():
+                return
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path == "/api/v1/config/test":
                 return self._test_provider_connection()
             if path == "/api/v1/config":
                 data = self._read_json()
+                if data is None:
+                    return
                 provider = str(data.get("provider", "ollama")).strip().lower()
                 model = str(data.get("model", "")).strip()
                 api_base = str(data.get("api_base", "")).strip().rstrip("/")
                 api_key = str(data.get("api_key", ""))
                 if provider not in ("ollama", "openai-compatible") or not model:
                     return self._send_json(error_envelope("bad_request", "Choose a provider and model."), 400)
-                if provider == "openai-compatible" and not api_base.startswith(("http://", "https://")):
-                    return self._send_json(error_envelope("bad_request", "API base must be an http(s) URL."), 400)
+                if provider == "openai-compatible":
+                    problem = TraceConfig._validate_http_url(
+                        "api_base", api_base, require_v1_base=True)
+                    if problem:
+                        return self._send_json(error_envelope("bad_request", problem), 400)
                 next_cfg = dataclasses.replace(
                     config, provider=provider, ollama_model=model,
                     api_base=api_base or None, ollama_api_key=api_key or None,
@@ -606,6 +697,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 return self._send_json(config.redacted())
             if path == "/api/v1/investigations":
                 data = self._read_json()
+                if data is None:
+                    return
                 req = InvestigationRequest.from_dict(data)
                 problems = req.validate()
                 if problems:
@@ -645,25 +738,52 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 # listing so nothing is deleted without intent. Only
                 # *.trace-bak / *.trace-bak-1 inside the project root qualify.
                 data = self._read_json()
+                if data is None:
+                    return
                 project_dir = str(data.get("project_dir") or "").strip() or None
                 dry_run = bool(data.get("dry_run", True))
                 result = store.engine.cleanup_backups(project_dir, dry_run=dry_run)
                 return self._send_json(result, 200 if result.get("ok") else 400)
             if path == "/api/v1/open-file":
                 data = self._read_json()
+                if data is None:
+                    return
                 target = str(data.get("path", ""))
                 line = data.get("line")
+                inv_id = str(data.get("investigation_id") or "").strip()
+                project_dir = str(data.get("project_dir") or "").strip()
                 if not target:
                     return self._send_json(error_envelope(
                         "bad_request", "Missing 'path'"), 400)
+                if not inv_id and not project_dir:
+                    return self._send_json(error_envelope(
+                        "bad_request",
+                        "Missing 'investigation_id' or 'project_dir'"), 400)
+                root = ""
+                if inv_id:
+                    root = str(store.request_context(inv_id).get("project_dir") or "").strip()
+                    if not root:
+                        return self._send_json(error_envelope(
+                            "bad_request",
+                            "Project root is not available for this investigation."), 400)
+                else:
+                    root = project_dir
+                root_path = Path(root).resolve()
+                if not root_path.is_dir():
+                    return self._send_json(error_envelope(
+                        "bad_request", "Project root is not a directory."), 400)
                 result = open_file_in_editor(
-                    target, int(line) if isinstance(line, int) else None)
-                return self._send_json(result,
-                                       200 if result.get("ok") else 404)
+                    target, int(line) if isinstance(line, int) else None,
+                    allowed_root=root_path)
+                status = 200 if result.get("ok") else int(result.get("status", 404))
+                result = {k: v for k, v in result.items() if k != "status"}
+                return self._send_json(result, status)
             if path == "/api/v1/chat":
                 # Plain conversation: model round-trip only, no evidence, no
                 # tools. Also answer in text the UI can show as a bubble.
                 data = self._read_json()
+                if data is None:
+                    return
                 message = str(data.get("message", "")).strip()
                 if not message:
                     return self._send_json(error_envelope(
@@ -689,6 +809,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             ``follow_up_of``.
             """
             data = self._read_json()
+            if data is None:
+                return
             prior = store.resolve_report(parent_id)
             if prior is None:
                 return self._send_json(error_envelope(
@@ -721,6 +843,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             refused with 409, never force-applied. Body: {"dry_run": bool}.
             """
             data = self._read_json()
+            if data is None:
+                return
             dry_run = bool(data.get("dry_run", False))
             report = store.resolve_report(inv_id)
             if report is None:
@@ -756,10 +880,9 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 "; ".join(outcome.get("warnings", []) or "")), 409)
 
         def do_OPTIONS(self):
+            if not self._trusted_request():
+                return
             self.send_response(204)
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.end_headers()
 
     return Handler
