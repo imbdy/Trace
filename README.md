@@ -202,6 +202,7 @@ for backend-only, CI, and source workflows:
 | `TRACE_HISTORY` | `1` | Set `0` to disable the investigation journal |
 | `TRACE_HISTORY_MAX` | `500` | Maximum journal entries |
 | `TRACE_HISTORY_DIR` | platform default | Report journal location |
+| `TRACE_FEATURE_<NAME>` | `0` | Opt-in experimental flag (e.g. `TRACE_FEATURE_DETAILED_HEALTH=1`) |
 | `TRACE_PYTHON` | `python` | Python executable used by Electron |
 | `TRACE_EDITOR` | unset | Editor command template for open-at-line, e.g. `code --goto {path}:{line}` |
 

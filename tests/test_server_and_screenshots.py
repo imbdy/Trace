@@ -88,6 +88,41 @@ class TestServer(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
 
+    def test_detailed_health_feature_flag_is_opt_in(self):
+        class StubOllama:
+            def chat(self, messages, **kw):
+                return "{}"
+
+        off = TraceConfig(bind_host="127.0.0.1", bind_port=18780)
+        server = run_server(off, engine=InvestigationEngine(off, ollama=StubOllama()),
+                            block=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            time.sleep(0.3)
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:18780/api/v1/health") as r:
+                body = json.loads(r.read())
+            self.assertNotIn("provider", body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        on = TraceConfig(bind_host="127.0.0.1", bind_port=18781,
+                         feature_flags={"DETAILED_HEALTH": True})
+        server = run_server(on, engine=InvestigationEngine(on, ollama=StubOllama()),
+                            block=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            time.sleep(0.3)
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:18781/api/v1/health") as r:
+                body = json.loads(r.read())
+            self.assertEqual(body["provider"], "ollama")
+            self.assertTrue(body["feature_flags"]["DETAILED_HEALTH"])
+        finally:
+            server.shutdown()
+            server.server_close()
+
     def test_non_loopback_bind_rejected(self):
         config = TraceConfig(bind_host="0.0.0.0", bind_port=18778)
         with self.assertRaises(ValueError):

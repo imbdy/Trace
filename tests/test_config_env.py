@@ -44,6 +44,21 @@ class TestConfigEnv(unittest.TestCase):
         self.assertEqual(base.validate(), [])
         self.assertEqual(base.max_iterations, 64)
 
+    def test_feature_flags_default_off_and_parse_opt_in(self):
+        with mock.patch("trace_backend.config._candidate_env_files",
+                        return_value=[]):
+            with mock.patch.dict(os.environ,
+                                 {"TRACE_FEATURE_DETAILED_HEALTH": "1",
+                                  "TRACE_FEATURE_OTHER": "0",
+                                  "TRACE_FEATURE_": "1"}, clear=False):
+                cfg = TraceConfig.from_env()
+        self.assertTrue(cfg.feature_enabled("detailed_health"))
+        self.assertFalse(cfg.feature_enabled("OTHER"))
+        self.assertFalse(cfg.feature_enabled("MISSING"))
+        self.assertNotIn("", cfg.feature_flags)
+        self.assertTrue(cfg.redacted()["feature_flags"]["DETAILED_HEALTH"])
+        self.assertFalse(TraceConfig().feature_enabled("DETAILED_HEALTH"))
+
     def test_dotenv_file_is_loaded(self):
         with tempfile.TemporaryDirectory() as tmp:
             env_file = Path(tmp) / ".env"

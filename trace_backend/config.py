@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -105,6 +105,14 @@ class TraceConfig:
     # Agent-graph step budget (TRACE_MAX_ITERATIONS): how many node hops one
     # investigation may take before the cycle guard stops it honestly.
     max_iterations: int = DEFAULT_MAX_ITERATIONS
+    # Experimental feature switches (TRACE_FEATURE_<NAME>=1). Unknown flags are
+    # ignored and every flag defaults OFF, so a typo can never enable a
+    # half-finished behavior.
+    feature_flags: dict[str, bool] = field(default_factory=dict)
+
+    def feature_enabled(self, name: str) -> bool:
+        """True only when TRACE_FEATURE_<NAME> was explicitly enabled."""
+        return bool(self.feature_flags.get(name.strip().upper(), False))
 
     @classmethod
     def from_env(cls) -> "TraceConfig":
@@ -166,6 +174,12 @@ class TraceConfig:
         api_base = os.environ.get("TRACE_API_BASE") or None
         if api_base is not None:
             api_base = api_base.strip().rstrip("/") or None
+        feature_flags = {
+            key[len("TRACE_FEATURE_"):]: value.strip().lower()
+            in ("1", "true", "yes", "on")
+            for key, value in os.environ.items()
+            if key.startswith("TRACE_FEATURE_") and len(key) > len("TRACE_FEATURE_")
+        }
         return cls(
             ollama_host=os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST).rstrip("/"),
             ollama_model=os.environ.get("TRACE_MODEL", DEFAULT_MODEL),
@@ -187,6 +201,7 @@ class TraceConfig:
                 "TRACE_ALLOW_TESTS", "0").strip().lower()
             in ("1", "true", "yes", "on"),
             max_iterations=int(max_iterations),
+            feature_flags=feature_flags,
         )
 
     @staticmethod
@@ -266,6 +281,7 @@ class TraceConfig:
             "allow_file_edits": self.allow_file_edits,
             "allow_test_execution": self.allow_test_execution,
             "max_iterations": self.max_iterations,
+            "feature_flags": dict(self.feature_flags),
             "cloud_note": (
                 f"Model {self.ollama_model!r} may process submitted context "
                 "through Ollama's cloud service; it is not local-only."

@@ -598,8 +598,12 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path.rstrip("/") or "/"
             if path == "/api/v1/health":
-                return self._send_json({"ok": True, "service": "trace",
-                                        "time": time.time()})
+                payload = {"ok": True, "service": "trace", "time": time.time()}
+                if config.feature_enabled("DETAILED_HEALTH"):
+                    payload["provider"] = config.provider
+                    payload["model"] = config.ollama_model
+                    payload["feature_flags"] = dict(config.feature_flags)
+                return self._send_json(payload)
             if path == "/api/v1/config":
                 return self._send_json(config.redacted())
             if path == "/api/v1/investigations":
