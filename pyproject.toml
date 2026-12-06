@@ -1,6 +1,6 @@
 [project]
 name = "trace"
-version = "0.4.3"
+version = "0.5.0"
 description = "Trace — evidence-first desktop debugging backend"
 requires-python = ">=3.10"
 dependencies = []
