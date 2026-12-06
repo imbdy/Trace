@@ -64,7 +64,8 @@ bloat. What we keep is the discipline:
 - **Named nodes over shared state** — each stage is a small function that
   reads state, does one bounded job, and routes to the next node by name.
 - **Conditional routes** — invalid request → honest abort; explain mode →
-  skip `error_extract` and test execution; malformed model JSON → one
+  skip `error_extract` and test execution; review mode → skip
+  `error_extract` but keep opt-in tests; malformed model JSON → one
   bounded `repair` loop; verified diff + auto_fix → `apply_fix`.
 - **Parallel fan-out/fan-in** — `screenshot ∥ context` and
   `diagnostics ∥ tests ∥ code intelligence` run as
@@ -88,7 +89,7 @@ receive → capture_start ─┬─ screenshot ∥ capture ─┬→ project_roo
                          └────── (bounded pool) ──┘     │
                                                         │ root? ──✗→ honest abort
                                                         ▼
-                extract (skip ⟵ explain) ──▶ read (parallel batches)
+           extract (skip ⟵ explain/review) ──▶ read (parallel batches)
                                                         ▼
 collect ─┬─ diagnostics ∥ (opt-in) tests ∥ intelligence ─┬→ analyze → validate
          └────────────────── (bounded pool) ────────────┘     │       │
@@ -140,8 +141,10 @@ server.py ──▶ engine.follow_up  (prior report as context; same validator g
 investigation_engine.py  ✗──▶   history  (the engine never reads history)
 ```
 
-A finished investigation is recallable via `GET /api/v1/investigations/{id}`
-and followable via `POST /api/v1/investigations/{id}/follow-up` — see
+A finished investigation is recallable via `GET /api/v1/investigations/{id}`,
+followable via `POST /api/v1/investigations/{id}/follow-up`, and removable via
+`DELETE /api/v1/investigations/{id}` (or `DELETE /api/v1/investigations` to
+clear the journal) — see
 docs/API_CONTRACT.md. `TRACE_HISTORY=0` turns the journal off; every route then
 degrades honestly (empty list, 404) instead of failing.
 
