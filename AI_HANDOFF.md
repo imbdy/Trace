@@ -3,9 +3,9 @@
 This document gives another AI the context needed to start working on this repository safely and effectively.
 
 ## 1) What Trace is
-- **Product:** Evidence-first desktop debugging companion (Windows-primary), v**0.4.3**.
+- **Product:** Evidence-first desktop debugging companion (Windows-primary), v**0.5.0**.
 - **Core behavior:** Accepts a bug report/question, collects bounded/redacted evidence (project files, diagnostics, optional screenshot/context), asks a configured LLM for analysis, then **verifies every cited file/line and diff hunk against disk** before presenting findings. Unverified claims are labeled as hypotheses/warnings, never as confirmed facts.
-- **Modes:** `debug` (diagnosis + optional verified fix) and `explain` (code explanation; skips error extraction/test execution and does not propose/apply fixes as part of that flow).
+- **Modes:** `debug` (diagnosis + optional verified fix), `explain` (code explanation; skips error extraction/test execution and does not propose/apply fixes as part of that flow), and `review` (findings-first code audit; skips error extraction, keeps opt-in tests, findings carry normalized severity `critical|high|medium|low|info`, default `medium`).
 - **UI surfaces:** Electron command bar + results workspace (primary), Python/Tk fallback UI (`trace_ui/`), loopback HTTP backend (`trace_backend/`).
 - **Key promise:** “A model suggestion is not treated as a confirmed finding until the backend can verify it.”
 
@@ -60,7 +60,7 @@ See: `docs/ARCHITECTURE.md`, `tests/test_layering.py`, `tests/test_frontend_guar
 | `trace_backend/code_tools.py` | Grounded search/symbol/outline/tree/recency/config/annotation/test-failure tools, allowlisted+opt-in test runner |
 | `trace_backend/validator.py` | Verify locations/excerpts and fix diffs against disk; sanitize/label reports honestly |
 | `trace_backend/code_fixer.py` | Apply verified unified diffs safely (path checks, backups, dry-run, atomic replace) |
-| `trace_backend/history.py` | Atomic per-investigation JSON journal, recall/list/prune (best-effort) |
+| `trace_backend/history.py` | Atomic per-investigation JSON journal, recall/list/prune/delete/clear (best-effort), mode in summaries |
 | `trace_backend/chat.py` | Plain conversation (no tools/evidence/verification), bounded history |
 | `trace_backend/context_collector.py`, `screenshot_service.py`, `git_context.py` | Local context, screenshot capture/dispose, grounded git recency notes |
 
@@ -95,7 +95,7 @@ Main endpoints (see `docs/API_CONTRACT.md` for exact shapes):
 
 **Semantics to preserve:** clipboard only when explicitly requested; `auto_fix`/`apply-fix` require verified diffs and allowed edits (plus backups, confined paths); `run_tests` is opt-in server-side and allowlisted; SSE must replay/be race-safe and always deliver terminal completion; history recall is honest (404 when absent), never fabricated; `open-file` line jump is best-effort.
 
-**Electron preload bridge:** renderer actions/events flow only through `window.trace` (`submit`, `followUp`, `chat`, `cancel`, `showResults`, `history/showHistory`, `openFile`, `applyFix`, `saveReport`, provider/config/test calls, `onStage/onReport/onBackend`, resize/hide).
+**Electron preload bridge:** renderer actions/events flow only through `window.trace` (`submit`, `followUp`, `chat`, `cancel`, `showResults`, `history/showHistory`, `openFile`, `applyFix`, `saveReport`, provider/config/test/listModels calls, `deleteHistory/clearHistory`, `onStage/onReport/onBackend`, resize/hide).
 
 ## 8) Configuration & environment
 **Desktop users:** configure provider/model/API base/key in the app UI. Keys are kept out of renderer and persisted via Electron encrypted storage when available.

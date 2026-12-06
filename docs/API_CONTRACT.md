@@ -24,7 +24,7 @@ Request (`InvestigationRequest`):
   "follow_up_of": "inv-abc123 (optional; see POST .../follow-up)",
   "auto_fix": false,
   "run_tests": false,
-  "investigation_type": "debug | explain (default debug)"
+  "investigation_type": "debug | explain | review (default debug)"
 }
 ```
 
@@ -46,6 +46,10 @@ Request (`InvestigationRequest`):
   candidate files found from the request text, and answers with the
   code-explanation prompt (`root_cause` then describes the code's
   purpose/intent, and no fix is proposed unless there is a clear bug).
+- `investigation_type="review"`: review the code for correctness, robustness,
+  readability and risk — no crash is required. Error extraction is skipped,
+  findings carry severities, and opt-in test output is still allowed as
+  evidence.
 
 Response: `{"investigation_id": "inv-abc123"}`.
 
@@ -65,7 +69,7 @@ Poll status/result (`InvestigationStatus`):
   "stage": "read_files",
   "report": { "..." (when done) },
   "error": { "code": "...", "message": "..." },
-  "investigation_type": "debug | explain (echoed from the request)"
+  "investigation_type": "debug | explain | review (echoed from the request)"
 }
 ```
 
@@ -89,7 +93,7 @@ Report (`InvestigationReport`):
   "findings": [
     {"title": "...", "file_path": "app.py", "start_line": 4, "end_line": 5,
      "code_excerpt": "    4: ...", "explanation": "...", "evidence": "...",
-     "confidence": "medium", "verified": true}
+     "confidence": "medium", "severity": "high", "verified": true}
   ],
   "recommended_fix": {"description": "...", "diff": "...", "rationale": "..."},
   "alternative_hypotheses": ["..."],
@@ -112,6 +116,9 @@ Rules the frontend can rely on:
   `[UNVERIFIED: reason]` marker in `evidence` plus a `warnings` entry.
 - Paths/line numbers are never invented; low evidence → `confidence: low`
   + `needs_more_info` instead of fabrication.
+- `findings[].severity` is normalised to `critical | high | medium | low |
+  info` (unknown values fall back to `medium`); it is advisory, never a
+  substitute for `verified`.
 
 ## GET /api/v1/investigations → 200
 
@@ -123,8 +130,8 @@ Past investigations, newest first (`?limit=N`, default 50):
     {"investigation_id": "inv-abc123", "status": "done",
      "created_at": 1234567890.0, "summary": "...", "confidence": "medium",
      "finding_count": 2, "verified_count": 1,
-     "project_dir": "C:/code/myapp", "request_text_preview": "App crashes…",
-     "follow_up_of": ""}
+      "project_dir": "C:/code/myapp", "investigation_type": "debug",
+      "request_text_preview": "App crashes…", "follow_up_of": ""}
   ],
   "count": 1
 }
@@ -133,6 +140,20 @@ Past investigations, newest first (`?limit=N`, default 50):
 Empty (`{"investigations": [], "count": 0}`) when history is disabled or
 nothing has been recorded yet. `follow_up_of` is the parent id for follow-ups,
 otherwise `""`.
+
+## DELETE /api/v1/investigations/{id} · DELETE /api/v1/investigations
+
+History management:
+
+- `DELETE /api/v1/investigations/{id}` removes one stored investigation and
+  returns `{"ok": true, "investigation_id": "..."}`. A live, still-running job
+  is refused with `409 bad_state` (cancel it first); an id in neither memory
+  nor the journal is `404 not_found` — never a silent success.
+- `DELETE /api/v1/investigations` clears the journal and returns
+  `{"ok": true, "removed": N}`. Running jobs are untouched.
+
+Deleting history never touches project files; it only removes Trace's saved
+verdict.
 
 ## POST /api/v1/investigations/{id}/follow-up → 202
 
@@ -298,3 +319,22 @@ the UI can render the message directly):
 
 400 `bad_request` only for an invalid request body (unknown provider, empty
 model, openai-compatible without an http(s) api_base).
+
+## GET · POST /api/v1/models → 200
+
+The settings panel's "Load models" discovery step. Never persists anything:
+
+- `GET /api/v1/models?provider=…&api_base=…` lists models for the running
+  configuration with those query overrides. GET deliberately accepts no
+  `api_key`, so a key never has to travel in a URL.
+- `POST /api/v1/models` mirrors `POST /config` field names (`provider`,
+  `api_base`, `api_key`) so unsaved settings can be previewed; omitted fields
+  fall back to the running configuration. No `model` is required.
+
+```json
+{"ok": true, "models": ["llama3.2", "gemma4:31b-cloud"], "provider": "ollama"}
+```
+
+Failure is HTTP 200 with `{"ok": false, "models": [], "error": "..."}` so the
+panel can stay open and show the reason. 400 `bad_request` only for an unknown
+provider or an invalid openai-compatible `api_base`.
