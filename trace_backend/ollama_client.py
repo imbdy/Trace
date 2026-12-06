@@ -311,6 +311,19 @@ class OllamaClient:
                          cancel_event=cancel_event, timeout=timeout)
 
     # -- connection test ----------------------------------------------------
+    def list_models(self, config: TraceConfig | None = None,
+                    *, timeout: float | None = None) -> dict:
+        """List provider models without mutating the live client.
+
+        Mirrors :meth:`probe`: an unsaved candidate ``config`` is honoured for
+        this call only, so the settings panel can preview models for a provider
+        before saving it. Returns ``{"ok": True, "models": [...]}`` and raises
+        an :class:`OllamaError` family member on failure.
+        """
+        tester = copy.copy(self)
+        tester.config = config or self.config
+        return tester.check_connection(timeout=timeout)
+
     def probe(self, config: TraceConfig | None = None,
               *, timeout: float | None = None) -> str:
         """One minimal ``Say OK`` round-trip for a connection test.

@@ -11,6 +11,10 @@ Endpoints (see docs/API_CONTRACT.md):
   POST /api/v1/investigations/{id}/cancel   cancel a running investigation
   POST /api/v1/investigations/{id}/follow-up  ask a follow-up question
   POST /api/v1/investigations/{id}/apply-fix  apply the verified fix diff
+  DELETE /api/v1/investigations/{id}        delete one finished investigation
+  DELETE /api/v1/investigations             clear stored history
+  GET  /api/v1/models                       list models for the live provider
+  POST /api/v1/models                       list models for a candidate config
   POST /api/v1/open-file                    {path, line?} → OS open
 
 Binds to 127.0.0.1 only. Never expose to the network.
@@ -260,6 +264,36 @@ class InvestigationStore:
         if self.history is None:
             return []
         return self.history.list(limit=limit)
+
+    def delete_history(self, inv_id: str) -> str:
+        """Delete one stored investigation.
+
+        Returns ``"deleted"``, ``"running"`` (a live job must be cancelled
+        first) or ``"missing"`` (never recorded / history off).
+        """
+        job = self.get(inv_id)
+        if job is not None and job.status == "running":
+            return "running"
+        if self.history is None or not self.history.delete(inv_id):
+            return "missing"
+        with self.lock:
+            self.jobs.pop(inv_id, None)
+        return "deleted"
+
+    def clear_history(self) -> int:
+        """Delete every finished, stored investigation; return the count.
+
+        Running jobs are left untouched (they are not history yet) and keep
+        streaming; once finished they are journaled normally.
+        """
+        if self.history is None:
+            return 0
+        removed = self.history.clear()
+        with self.lock:
+            for inv_id, job in list(self.jobs.items()):
+                if job.status != "running":
+                    self.jobs.pop(inv_id, None)
+        return removed
 
     def recall(self, inv_id: str) -> InvestigationStatus | None:
         """A finished investigation that is no longer in memory.
@@ -591,6 +625,57 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             latency_ms = int((time.monotonic() - started) * 1000)
             return self._send_json({"ok": True, "latency_ms": latency_ms})
 
+        def _list_models(self):
+            """GET/POST /api/v1/models — provider model names for the picker.
+
+            The body (POST) or query (GET) mirrors POST /config field names
+            (provider, api_base, api_key); omitted fields fall back to the live
+            configuration and are NEVER persisted. GET accepts provider /
+            api_base only, so an API key never has to travel in a URL. Returns
+            ``{"ok": true, "models": [...]}`` on success and
+            ``{"ok": false, "models": [], "error": "..."}`` (200) on failure,
+            so the settings panel can stay open and show the reason.
+            """
+            if self.command == "POST":
+                data = self._read_json()
+                if data is None:
+                    return
+            else:
+                params = urllib.parse.parse_qs(
+                    urllib.parse.urlparse(self.path).query)
+                data = {k: v[0] for k, v in params.items()}
+
+            def field(name: str, fallback: str) -> str:
+                value = data.get(name)
+                return fallback if value is None else str(value)
+
+            provider = field("provider", config.provider).strip().lower()
+            api_base = field("api_base", config.api_base or "").strip().rstrip("/")
+            api_key = field("api_key", config.ollama_api_key or "")
+            if provider not in ("ollama", "openai-compatible"):
+                return self._send_json(
+                    error_envelope("bad_request", "Unknown provider."), 400)
+            if provider == "openai-compatible":
+                problem = TraceConfig._validate_http_url(
+                    "api_base", api_base, require_v1_base=True)
+                if problem:
+                    return self._send_json(
+                        error_envelope("bad_request", problem), 400)
+            candidate = dataclasses.replace(
+                config, provider=provider, api_base=api_base or None,
+                ollama_api_key=api_key or None,
+                ollama_host=api_base or config.ollama_host)
+            try:
+                result = store.engine.ollama.list_models(
+                    candidate, timeout=PROBE_TIMEOUT_S)
+            except Exception as e:  # transport, auth or malformed reply
+                message = str(e).strip() or type(e).__name__
+                return self._send_json(
+                    {"ok": False, "models": [], "error": message[:500]})
+            models = [str(m) for m in result.get("models", []) if m]
+            return self._send_json(
+                {"ok": True, "models": models, "provider": provider})
+
         # -- routes -------------------------------------------------------
         def do_GET(self):
             if not self._trusted_request():
@@ -606,6 +691,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 return self._send_json(payload)
             if path == "/api/v1/config":
                 return self._send_json(config.redacted())
+            if path == "/api/v1/models":
+                return self._list_models()
             if path == "/api/v1/investigations":
                 listing = self._history_list(parsed.query)
                 if listing is None:
@@ -676,6 +763,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             path = parsed.path.rstrip("/") or "/"
             if path == "/api/v1/config/test":
                 return self._test_provider_connection()
+            if path == "/api/v1/models":
+                return self._list_models()
             if path == "/api/v1/config":
                 data = self._read_json()
                 if data is None:
@@ -882,6 +971,30 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             return self._send_json(error_envelope(
                 "bad_state", reason or "Fix could not be applied.",
                 "; ".join(outcome.get("warnings", []) or "")), 409)
+
+        def do_DELETE(self):
+            if not self._trusted_request():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path.rstrip("/") or "/"
+            if path == "/api/v1/investigations":
+                removed = store.clear_history()
+                return self._send_json({"ok": True, "removed": removed})
+            parts = path.split("/")
+            if (len(parts) == 5
+                    and parts[1:4] == ["api", "v1", "investigations"]):
+                inv_id = parts[4]
+                outcome = store.delete_history(inv_id)
+                if outcome == "running":
+                    return self._send_json(error_envelope(
+                        "bad_state",
+                        "Investigation is still running; cancel it first."), 409)
+                if outcome == "missing":
+                    return self._send_json(error_envelope(
+                        "not_found", f"Unknown investigation {inv_id}"), 404)
+                return self._send_json(
+                    {"ok": True, "investigation_id": inv_id})
+            return self._send_json(error_envelope("not_found", "Unknown route"), 404)
 
         def do_OPTIONS(self):
             if not self._trusted_request():
