@@ -26,6 +26,8 @@ class FindingView:
     verified: bool
     location_label: str = ""
     verification_note: str = ""
+    # Advisory urgency ("critical"|"high"|"medium"|"low"|"info") or "".
+    severity: str = ""
     # Grounded version-control context ("last changed in commit …") or "".
     git_context: str = ""
 
@@ -51,13 +53,21 @@ class ResultView:
     fix_diff_verified: bool = False
     # Populated when auto_fix wrote the diff to disk (files + .trace-bak).
     fix_applied: dict | None = None
-    # "debug" (default) or "explain": echoed from the request so the results
-    # window can tailor the verdict view (e.g. no fix/apply sections).
+    # "debug" (default), "explain" or "review": echoed from the request so the
+    # results window can tailor the verdict view (e.g. no fix/apply sections).
     investigation_type: str = "debug"
     alternative_hypotheses: list[str] = field(default_factory=list)
     needs_more_info: list[str] = field(default_factory=list)
     evidence_summary: str = ""
     warnings: list[str] = field(default_factory=list)
+
+
+_SEVERITIES = {"critical", "high", "medium", "low", "info"}
+
+
+def _severity(value) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in _SEVERITIES else ""
 
 
 def _s(value, limit: int = 6000) -> str:
@@ -127,6 +137,7 @@ def _build(status: dict) -> ResultView:
             confidence=str(f.get("confidence", "low")),
             verified=verified,
             location_label=format_location(str(f.get("file_path", "")), start, end),
+            severity=_severity(f.get("severity")),
             git_context=_s(f.get("git_context", "")),
             verification_note=(
                 "Verified against files on disk."

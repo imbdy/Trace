@@ -149,6 +149,22 @@ class TestResultModel(unittest.TestCase):
         self.assertTrue(view.complete)
         self.assertEqual(view.investigation_type, "explain")
 
+    def test_investigation_type_review_carried_through(self):
+        status = self._status()
+        status["investigation_type"] = "review"
+        view = build_result_view(status)
+        self.assertTrue(view.complete)
+        self.assertEqual(view.investigation_type, "review")
+
+    def test_finding_severity_carried_and_normalised(self):
+        status = self._status()
+        status["report"]["findings"][0]["severity"] = "High"
+        status["report"]["findings"][1]["severity"] = "catastrophic"
+        view = build_result_view(status)
+        self.assertEqual(view.findings[0].severity, "high")
+        self.assertEqual(view.findings[1].severity, "",
+                         "unknown severities are omitted, never invented")
+
     def test_location_format(self):
         self.assertEqual(format_location("a.py", 4, 5), "a.py:4–5")
         self.assertEqual(format_location("a.py", 4, 4), "a.py:4")
@@ -201,7 +217,8 @@ class TestInvestigationTypePlumbing(unittest.TestCase):
         proto = pathlib.Path(__file__).resolve().parent.parent / "electron" / \
             "src" / "shared" / "protocol.ts"
         text = proto.read_text(encoding="utf-8")
-        self.assertIn('investigation_type?: "debug" | "explain"', text)
+        self.assertIn('investigation_type?: "debug" | "explain" | "review"',
+                      text)
 
 
 class TestNoForbiddenIntegrations(unittest.TestCase):
