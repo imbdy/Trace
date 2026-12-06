@@ -12,7 +12,7 @@ export interface StartRequest {
   extra_context?: string;
   auto_fix?: boolean;
   run_tests?: boolean;
-  investigation_type?: "debug" | "explain";
+  investigation_type?: "debug" | "explain" | "review";
 }
 
 export interface ProgressEvent {
@@ -33,7 +33,18 @@ export interface Finding {
   evidence: string;
   confidence: string;
   verified: boolean;
+  // Advisory urgency: "critical" | "high" | "medium" | "low" | "info".
+  severity?: string;
   git_context?: string;
+}
+
+// GET/POST /models — provider discovery for the settings picker. `ok: false`
+// still arrives over HTTP 200 so the panel can show the reason inline.
+export interface ProviderModels {
+  ok: boolean;
+  models: string[];
+  provider?: string;
+  error?: string;
 }
 
 export interface RecommendedFix {
@@ -83,7 +94,7 @@ export interface InvestigationStatus {
   stage: string;
   report?: InvestigationReport | null;
   error?: { code: string; message: string; hint?: string } | null;
-  investigation_type?: "debug" | "explain";
+  investigation_type?: "debug" | "explain" | "review";
 }
 
 // Labels shown ONLY for backend stages actually received. Never simulated.

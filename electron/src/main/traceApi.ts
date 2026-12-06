@@ -112,6 +112,14 @@ export class TraceApi {
     return payload;
   }
 
+  // Settings-panel model picker: the backend enumerates the provider's models
+  // for a candidate (unsaved) config. HTTP 200 either way; ApiError only for a
+  // down backend or an invalid body.
+  async listModels(config: { provider?: string; api_base?: string; api_key?: string }): Promise<Record<string, unknown>> {
+    const { payload } = await this.request("POST", "/models", config ?? {});
+    return payload;
+  }
+
   async providerConfig(): Promise<Record<string, unknown>> {
     const { payload } = await this.request("GET", "/config");
     return payload;
@@ -128,6 +136,19 @@ export class TraceApi {
     const { payload } = await this.request("GET", `/investigations?${params}`);
     return Array.isArray(payload.investigations)
       ? payload.investigations as Record<string, unknown>[] : [];
+  }
+
+  // History management. Deleting one is idempotent-safe on the backend (a
+  // missing id is an honest 404); clearing returns how many entries went away.
+  async deleteHistory(id: string): Promise<Record<string, unknown>> {
+    const { payload } = await this.request(
+      "DELETE", `/investigations/${encodeURIComponent(id)}`);
+    return payload;
+  }
+
+  async clearHistory(): Promise<Record<string, unknown>> {
+    const { payload } = await this.request("DELETE", "/investigations");
+    return payload;
   }
 
   async cancel(id: string): Promise<Record<string, unknown>> {
