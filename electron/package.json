@@ -1,6 +1,6 @@
 {
   "name": "trace-desktop",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "private": true,
   "author": "imbdy",
   "description": "Trace evidence-first debugging console (Electron frontend, Python backend)",

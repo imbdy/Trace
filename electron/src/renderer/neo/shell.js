@@ -34,7 +34,7 @@
   function currentMode() {
     try {
       var sel = document.querySelector('#ask-mode input[name="investigation_type"]:checked');
-      if (sel && (sel.value === 'debug' || sel.value === 'explain')) return sel.value;
+      if (sel && (sel.value === 'debug' || sel.value === 'explain' || sel.value === 'review')) return sel.value;
     } catch (e) {}
     return 'debug';
   }
@@ -192,6 +192,8 @@
     var kind = document.getElementById('provider-kind');
     var row = document.getElementById('provider-base-row');
     if (row) row.hidden = !kind || kind.value !== 'openai-compatible';
+    var list = document.getElementById('provider-model-options');
+    if (list) list.innerHTML = ''; // switched provider: old models are stale
     testBadge(null); // a provider switch invalidates any probe result
   }
   /* ---- connection test: probe the typed-in provider before saving ---- */
@@ -228,6 +230,47 @@
     }).catch(function () {
       testBadge('fail', 'connection failed');
       providerStatus('test failed');
+    }).finally(function () { if (btn) btn.disabled = false; });
+  }
+  /* ---- model discovery: list the provider's models before saving ---- */
+  function loadModels() {
+    var kind = document.getElementById('provider-kind');
+    var model = document.getElementById('provider-model');
+    var base = document.getElementById('provider-base');
+    var key = document.getElementById('provider-key');
+    var btn = document.getElementById('provider-models');
+    var list = document.getElementById('provider-model-options');
+    if (!kind || !model || !list || !window.trace || !window.trace.listModels) return;
+    if (btn) btn.disabled = true;
+    testBadge('testing', 'Loading models...');
+    providerStatus('listing models...');
+    window.trace.listModels({
+      provider: kind.value,
+      api_base: base ? base.value : '', api_key: key ? key.value : ''
+    }).then(function (res) {
+      list.innerHTML = '';
+      if (!res || res.ok !== true) {
+        testBadge('fail', (res && res.error) || 'could not list models');
+        providerStatus('model list unavailable');
+        return;
+      }
+      var models = Array.isArray(res.models) ? res.models : [];
+      for (var i = 0; i < models.length; i++) {
+        var opt = document.createElement('option');
+        opt.value = String(models[i]);
+        list.appendChild(opt);
+      }
+      if (!models.length) {
+        testBadge('fail', 'provider returned no models');
+        providerStatus('no models returned');
+        return;
+      }
+      if (!String(model.value || '').trim()) model.value = String(models[0]);
+      testBadge('ok', models.length + ' models found');
+      providerStatus('pick a model, then test');
+    }).catch(function () {
+      testBadge('fail', 'could not list models');
+      providerStatus('model list unavailable');
     }).finally(function () { if (btn) btn.disabled = false; });
   }
   function saveProvider() {
@@ -413,7 +456,8 @@
     for (var m = 0; m < modeRadios.length; m++) {
       modeRadios[m].addEventListener('change', function () {
         var mode = currentMode();
-        note(mode === 'explain' ? 'ready to explain' : 'ready to debug', true);
+        note(mode === 'explain' ? 'ready to explain'
+          : mode === 'review' ? 'ready to review' : 'ready to debug', true);
       });
     }
   } catch (e) {}
@@ -425,6 +469,7 @@
   });
   wire('provider-save', saveProvider);
   wire('provider-test', testProvider);
+  wire('provider-models', loadModels);
   var providerKind = document.getElementById('provider-kind');
   if (providerKind) providerKind.addEventListener('change', providerKindChanged);
   wire('chat-send', function () { chatSend(); });
