@@ -1,3 +1,21 @@
+# 0.5.0
+
+Review, priorities, and housekeeping
+
+- **Review** joins Debug and Explain: ask Trace to audit code for correctness
+  and risk without a crash report. Reviews skip error extraction but can still
+  use opt-in test output as evidence.
+- Every finding now carries a severity (`critical`, `high`, `medium`, `low`,
+  `info`) shown as a badge in results and included in exported reports.
+  Severity is advisory; verification remains the source of truth.
+- The model connection panel can fetch the provider's available models with
+  **Load models**, then test the chosen one — no more typing identifiers from
+  memory.
+- Results history is manageable: remove a single verdict or clear finished
+  history. Running investigations are refused, and clearing history only
+  removes Trace's saved verdict, never project files.
+- History entries now show their mode alongside the date.
+
 # 0.4.3
 
 Model connections and interface polish

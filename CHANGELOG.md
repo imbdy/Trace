@@ -3,6 +3,22 @@
 All notable changes to Trace. Versions follow the release commit messages.
 Dates are UTC.
 
+## 0.5.0 — 2026-12-06
+
+- Added **Review** mode: audit code for correctness, risk and readability
+  without requiring a crash. It skips error extraction, still allows opt-in
+  tests as evidence, and answers with a findings-first review prompt.
+- Findings now carry a normalized `severity` (`critical | high | medium | low |
+  info`, default `medium`) across the backend, Electron and Tk surfaces, with
+  badges in results and severity lines in exported reports.
+- The model connection panel can **Load models** from the configured provider
+  (`GET|POST /api/v1/models`); discovery never persists settings, and failures
+  keep the panel open with the reason.
+- Results history can delete a single entry or clear finished history
+  (`DELETE /api/v1/investigations/{id}` and `DELETE /api/v1/investigations`),
+  with running jobs refused and project files never touched.
+- History entries remember their mode, shown as `Mode · date` in both UIs.
+
 ## 0.4.3 — 2026-10-24
 
 - Added an in-app provider panel for Ollama and OpenAI-compatible APIs,
