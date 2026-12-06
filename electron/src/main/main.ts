@@ -481,7 +481,8 @@ async function runInvestigation(text: string, opts: Record<string, unknown>, fol
   run = { id: "", abort };
   const autoFix = !followUpOf && (opts.autoFix === true || (opts as { auto_fix?: boolean }).auto_fix === true);
   const investigationType =
-    (opts.investigation_type === "explain" ? "explain" : "debug");
+    opts.investigation_type === "explain" ? "explain"
+      : opts.investigation_type === "review" ? "review" : "debug";
   try {
     const id = followUpOf
       ? await api.followUp(followUpOf, text)
@@ -693,6 +694,33 @@ function setupIpc(): void {
       return { ok: false as const, error: `${err.message || "Test failed."}${err.hint ? " " + err.hint : ""}` };
     }
   });
+  // Model picker: enumerate the provider's models for the panel's current
+  // (unsaved) settings. No model is required — listing IS the discovery step.
+  ipcMain.handle("trace:list-models", async (_e, raw: Record<string, unknown>) => {
+    if (!(await backend.health())) {
+      const ok = await backend.ensure(__dirname);
+      if (!ok) return { ok: false as const, models: [], error: "Backend unavailable — could not start it." };
+    }
+    const candidate = {
+      provider: raw && raw.provider === "openai-compatible" ? "openai-compatible" : "ollama",
+      api_base: String(raw && raw.api_base || "").trim().slice(0, 500),
+      api_key: String(raw && raw.api_key || "").trim().slice(0, 1000),
+    };
+    try {
+      const out = await api.listModels(candidate) as { ok?: boolean; models?: unknown; error?: string };
+      const models = Array.isArray(out.models)
+        ? out.models.filter((m): m is string => typeof m === "string" && !!m).slice(0, 500)
+        : [];
+      if (out.ok === false) {
+        return { ok: false as const, models: [], error: String(out.error || "Could not list models.") };
+      }
+      return { ok: true as const, models };
+    } catch (e) {
+      const err = e as ApiError;
+      return { ok: false as const, models: [],
+               error: `${err.message || "Could not list models."}${err.hint ? " " + err.hint : ""}` };
+    }
+  });
   ipcMain.handle("trace:cancel", async () => {
     if (!run) return { ok: false as const };
     run.abort.abort();
@@ -724,6 +752,30 @@ function setupIpc(): void {
       lastStatus = st;
       return { ok: showResults(st) };
     } catch { return { ok: false as const, reason: "not_found" }; }
+  });
+
+  ipcMain.handle("trace:delete-history", async (_e, id: string) => {
+    if (typeof id !== "string" || !id.trim()) return { ok: false as const, reason: "missing_id" };
+    try {
+      await api.deleteHistory(id.trim());
+      return { ok: true as const };
+    } catch (e) {
+      const err = e as ApiError;
+      // "not_found" is honest: the entry is already gone, so the UI can just
+      // refresh; anything else carries the reason back to the user.
+      if (err.code === "not_found") return { ok: true as const, already_gone: true };
+      return { ok: false as const, reason: err.code || "delete_failed", error: err.message };
+    }
+  });
+
+  ipcMain.handle("trace:clear-history", async () => {
+    try {
+      const out = await api.clearHistory();
+      return { ok: true as const, removed: Number(out.removed) || 0 };
+    } catch (e) {
+      const err = e as ApiError;
+      return { ok: false as const, reason: err.code || "clear_failed", error: err.message };
+    }
   });
 
   ipcMain.handle("trace:open-file", async (_e, filePath: string, line?: number, investigationId?: string) => {

@@ -15,12 +15,16 @@ export interface TraceBridge {
     Promise<Record<string, unknown>>;
   testProviderConnection: (config?: { provider?: string; model?: string; api_base?: string; api_key?: string }) =>
     Promise<Record<string, unknown>>;
+  listModels: (config?: { provider?: string; api_base?: string; api_key?: string }) =>
+    Promise<Record<string, unknown>>;
   cancel: () => Promise<{ ok: boolean }>;
   applyFix: (id: string, dryRun?: boolean) => Promise<Record<string, unknown>>;
   showResults: () => Promise<{ ok: boolean }>;
   current: () => Promise<{ id: string | null }>;
   history: (query?: string, limit?: number) => Promise<Record<string, unknown>[] | null>;
   showHistory: (id: string) => Promise<{ ok: boolean; reason?: string }>;
+  deleteHistory: (id: string) => Promise<{ ok: boolean; reason?: string; error?: string }>;
+  clearHistory: () => Promise<{ ok: boolean; removed?: number; reason?: string; error?: string }>;
   openFile: (path: string, line?: number, investigationId?: string) => Promise<Record<string, unknown>>;
   saveReport: (status: unknown) => Promise<{ ok: boolean; path?: string; reason?: string; error?: string }>;
   onStage: (cb: (ev: { investigation_id?: string; stage: string; message: string; progress: number }) => void) => void;
@@ -37,12 +41,15 @@ const api: TraceBridge = {
   getProviderConfig: () => ipcRenderer.invoke("trace:get-provider-config"),
   configureProvider: (config) => ipcRenderer.invoke("trace:configure-provider", config),
   testProviderConnection: (config) => ipcRenderer.invoke("trace:test-connection", config ?? {}),
+  listModels: (config) => ipcRenderer.invoke("trace:list-models", config ?? {}),
   cancel: () => ipcRenderer.invoke("trace:cancel"),
   applyFix: (id, dryRun) => ipcRenderer.invoke("trace:apply-fix", id, !!dryRun),
   showResults: () => ipcRenderer.invoke("trace:show-results"),
   current: () => ipcRenderer.invoke("trace:current"),
   history: (query, limit) => ipcRenderer.invoke("trace:history", query ?? "", typeof limit === "number" ? limit : undefined),
   showHistory: (id) => ipcRenderer.invoke("trace:show-history", id),
+  deleteHistory: (id) => ipcRenderer.invoke("trace:delete-history", id),
+  clearHistory: () => ipcRenderer.invoke("trace:clear-history"),
   openFile: (path, line, investigationId) => ipcRenderer.invoke("trace:open-file", path, line, investigationId),
   saveReport: (status) => ipcRenderer.invoke("trace:save-report", status),
   onStage: (cb) => ipcRenderer.on("trace:stage", (_e: IpcRendererEvent, ev) => cb(ev)),
