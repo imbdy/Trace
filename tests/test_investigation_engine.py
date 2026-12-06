@@ -141,6 +141,25 @@ class TestEngine(unittest.TestCase):
         self.assertIn("code-explanation assistant", system_msg["content"])
         self.assertNotIn("unified diff", system_msg["content"])
 
+    def test_review_mode_skips_extraction_and_uses_review_prompt(self):
+        engine, ollama = self._engine()
+        with mock.patch.object(eng_mod, "collect_diagnostics", return_value=[]), \
+                mock.patch.object(eng_mod, "extract_error_info") as mock_extract:
+            req = InvestigationRequest(
+                request_text="Review app.py for risks",
+                project_dir=str(self.root), include_screenshot=False,
+                investigation_type="review")
+            report = engine.investigate(req)
+        mock_extract.assert_not_called()
+        self.assertIsInstance(report, InvestigationReport)
+        self.assertEqual(ollama.calls, 1)
+        system_msg = ollama.last_messages[0]
+        self.assertEqual(system_msg["role"], "system")
+        self.assertIn("code-review assistant", system_msg["content"])
+        self.assertIn("severity", system_msg["content"])
+        # A review with no crash still produces a usable verdict.
+        self.assertEqual(report.summary, "Null deref")
+
     def test_cancellation_before_model(self):
         engine, _ = self._engine(delay=2.0)
         req = InvestigationRequest(request_text="hang?", project_dir=str(self.root),

@@ -64,6 +64,10 @@ class TestBooleanCoercion(unittest.TestCase):
             {"request_text": "x", "investigation_type": "Explain"})
         self.assertEqual(req.investigation_type, "explain",
                          "case-insensitive 'explain' must map honestly")
+        req = InvestigationRequest.from_dict(
+            {"request_text": "x", "investigation_type": " Review "})
+        self.assertEqual(req.investigation_type, "review",
+                         "case/whitespace-insensitive 'review' must survive")
 
 
 class TestSchemas(unittest.TestCase):
@@ -85,6 +89,38 @@ class TestSchemas(unittest.TestCase):
         rep = InvestigationEngine._parse_report("inv-1", raw)
         self.assertEqual(rep.confidence, "high")
         self.assertEqual(len(rep.findings), 1)
+
+    def test_severity_is_parsed_and_normalised(self):
+        raw = ('{"summary": "s", "root_cause": "r", "confidence": "high", '
+               '"findings": ['
+               '{"title": "a", "file_path": "a.py", "start_line": 1, '
+               '"end_line": 1, "severity": "HIGH"},'
+               '{"title": "b", "file_path": "b.py", "start_line": 1, '
+               '"end_line": 1, "severity": "made-up"},'
+               '{"title": "c", "file_path": "c.py", "start_line": 1, '
+               '"end_line": 1, "severity": "error"}'
+               ']}')
+        rep = InvestigationEngine._parse_report("inv-1", raw)
+        self.assertEqual([f.severity for f in rep.findings],
+                         ["high", "medium", "high"])
+
+    def test_sanitize_report_normalises_hand_built_severity(self):
+        import tempfile
+        from pathlib import Path
+        from trace_backend.schemas import Finding
+        from trace_backend.validator import sanitize_report
+        with tempfile.TemporaryDirectory() as td:
+            rep = InvestigationReport(investigation_id="i", summary="s",
+                                      root_cause="r", confidence="low")
+            rep.findings = [
+                Finding(title="a", file_path="missing.py", start_line=1,
+                        end_line=1, severity="warning"),
+                Finding(title="b", file_path="missing.py", start_line=1,
+                        end_line=1, severity="catastrophic"),
+            ]
+            out = sanitize_report(Path(td), rep)
+            self.assertEqual([f.severity for f in out.findings],
+                             ["medium", "medium"])
 
     def test_parse_fenced_json(self):
         raw = '```json\n{"summary": "s", "root_cause": "r", "confidence": "low"}\n```'
