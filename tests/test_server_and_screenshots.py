@@ -360,6 +360,96 @@ class TestConfigTestEndpoint(unittest.TestCase):
             self.assertEqual(detail["error"]["code"], "bad_request")
 
 
+class _ModelsOllama:
+    """list_models stub: records the candidate config, replies or raises."""
+
+    def __init__(self, models=None, exc: Exception | None = None):
+        self.models = models if models is not None else ["model-a", "model-b", ""]
+        self.exc = exc
+        self.calls: list[dict] = []
+
+    def list_models(self, config: TraceConfig | None = None,
+                    timeout: float | None = None):
+        self.calls.append({"config": config, "timeout": timeout})
+        if self.exc is not None:
+            raise self.exc
+        return {"ok": True, "models": self.models}
+
+    def chat(self, messages, **kw):
+        raise AssertionError("chat must not be called by model discovery")
+
+
+class TestModelsEndpoint(unittest.TestCase):
+    """GET/POST /api/v1/models — the settings panel's model picker."""
+
+    PORT = 18798
+
+    def setUp(self):
+        self.ollama = _ModelsOllama()
+        self.config = TraceConfig(ollama_host="http://127.0.0.1:11434",
+                                  ollama_model="saved-model",
+                                  bind_host="127.0.0.1", bind_port=self.PORT)
+        self.server = run_server(self.config, engine=_StubEngine(self.ollama),
+                                 block=False)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        time.sleep(0.3)
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def _get(self, path: str) -> dict:
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.PORT}{path}") as r:
+            return json.loads(r.read())
+
+    def _post(self, body: dict) -> dict:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.PORT}/api/v1/models",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            return json.loads(r.read())
+
+    def test_get_lists_models_for_the_live_config(self):
+        payload = self._get("/api/v1/models")
+        self.assertTrue(payload["ok"])
+        # Empty model names are dropped, never rendered as a blank option.
+        self.assertEqual(payload["models"], ["model-a", "model-b"])
+        self.assertEqual(payload["provider"], "ollama")
+        self.assertEqual(len(self.ollama.calls), 1)
+        self.assertEqual(self.ollama.calls[0]["timeout"], PROBE_TIMEOUT_S)
+        self.assertEqual(self.ollama.calls[0]["config"].ollama_model,
+                         "saved-model")
+
+    def test_post_previews_an_unsaved_provider_without_persisting_it(self):
+        payload = self._post({
+            "provider": "openai-compatible",
+            "api_base": "https://api.example.com/v1",
+            "api_key": "sk-unsaved"})
+        self.assertTrue(payload["ok"])
+        call = self.ollama.calls[0]["config"]
+        self.assertEqual(call.provider, "openai-compatible")
+        self.assertEqual(call.api_base, "https://api.example.com/v1")
+        self.assertEqual(call.ollama_api_key, "sk-unsaved")
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.PORT}/api/v1/config") as r:
+            cfg = json.loads(r.read())
+        self.assertEqual(cfg["provider"], "ollama")
+
+    def test_failure_is_an_honest_ok_false_with_no_models(self):
+        self.ollama.exc = OllamaConnectionError("refused")
+        payload = self._get("/api/v1/models")
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["models"], [])
+        self.assertIn("refused", payload["error"])
+
+    def test_invalid_provider_is_bad_request(self):
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            self._get("/api/v1/models?provider=weird")
+        self.assertEqual(cm.exception.code, 400)
+
+
 class TestOpenFileEndpointConfinement(unittest.TestCase):
     PORT = 18781
 

@@ -100,6 +100,7 @@ class TestHistoryJournal(unittest.TestCase):
         self.assertEqual(new["request_text_preview"], "why does it crash")
         self.assertEqual(new["verified_count"], 1)
         self.assertEqual(new["follow_up_of"], "inv-old")
+        self.assertEqual(new["investigation_type"], "debug")
         self.assertEqual(self.journal.list(limit=1), [new])
 
     def test_prune_keeps_only_newest(self):
@@ -123,6 +124,22 @@ class TestHistoryJournal(unittest.TestCase):
     def test_id_cannot_escape_the_history_dir(self):
         self.journal.record("../../escape", _payload("../../escape"))
         self.assertEqual([p.name for p in self.dir.glob("*.json")], ["escape.json"])
+
+    def test_delete_removes_one_entry(self):
+        self.journal.record("inv-1", _payload("inv-1"))
+        self.journal.record("inv-2", _payload("inv-2"))
+        self.assertTrue(self.journal.delete("inv-1"))
+        self.assertIsNone(self.journal.get("inv-1"))
+        self.assertIsNotNone(self.journal.get("inv-2"))
+        self.assertFalse(self.journal.delete("inv-1"),
+                         "deleting a missing entry is honestly False")
+
+    def test_clear_removes_every_entry(self):
+        for i in range(3):
+            self.journal.record(f"inv-{i}", _payload(f"inv-{i}"))
+        self.assertEqual(self.journal.clear(), 3)
+        self.assertEqual(self.journal.list(limit=10), [])
+        self.assertEqual(self.journal.clear(), 0)
 
     def test_missing_directory_is_tolerated(self):
         gone = HistoryJournal(str(Path(self.tmp.name) / "nope" / "deeper"),
@@ -160,6 +177,12 @@ class TestHistoryRecallOverHttp(unittest.TestCase):
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read())
+
+    def _delete(self, port: int, path: str) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}", method="DELETE")
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read())
 
@@ -232,6 +255,35 @@ class TestHistoryRecallOverHttp(unittest.TestCase):
                 parent_id)
             self.assertIsNone(fresh.recall("inv-does-not-exist"))
 
+
+    def test_delete_one_and_clear_history_over_http(self):
+        with tempfile.TemporaryDirectory() as td:
+            history_dir = Path(td) / "history"
+            journal = HistoryJournal(str(history_dir), max_entries=50)
+            for i in range(2):
+                journal.record(f"inv-{i}", _payload(f"inv-{i}",
+                                                    created_at=1000.0 + i))
+            config = self._config(18797, history_dir)
+            engine = InvestigationEngine(config, ollama=StubOllama())  # type: ignore[arg-type]
+            self._serve(config, engine)
+
+            status, payload = self._delete(18797, "/api/v1/investigations/inv-0")
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["ok"])
+            _, listing = self._get(18797, "/api/v1/investigations?limit=10")
+            self.assertEqual([e["investigation_id"] for e in
+                              listing["investigations"]], ["inv-1"])
+
+            # Deleting it again is an honest 404.
+            with self.assertRaises(urllib.error.HTTPError) as cm:
+                self._delete(18797, "/api/v1/investigations/inv-0")
+            self.assertEqual(cm.exception.code, 404)
+
+            status, payload = self._delete(18797, "/api/v1/investigations")
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["removed"], 1)
+            _, listing = self._get(18797, "/api/v1/investigations?limit=10")
+            self.assertEqual(listing["count"], 0)
 
     def test_unknown_follow_up_is_404(self):
         with tempfile.TemporaryDirectory() as td:
@@ -407,6 +459,25 @@ class TestStoreHistoryUnit(unittest.TestCase):
             store.jobs["inv-parent"] = _RunningJobStub()
             self.assertIsNone(store.resolve_report("inv-parent"))
             self.assertIsNone(store.resolve_report("inv-unknown"))
+
+    def test_store_delete_and_clear(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(Path(td))
+            store.history.record("inv-a", _payload("inv-a"))
+            store.history.record("inv-b", _payload("inv-b"))
+            self.assertEqual(store.delete_history("inv-a"), "deleted")
+            self.assertEqual(store.delete_history("inv-a"), "missing")
+            self.assertEqual([e["investigation_id"] for e in
+                              store.list_history(limit=10)], ["inv-b"])
+            self.assertEqual(store.clear_history(), 1)
+            self.assertEqual(store.list_history(limit=10), [])
+
+    def test_delete_refuses_a_running_job(self):
+        with tempfile.TemporaryDirectory() as td:
+            store = self._store(Path(td))
+            store.jobs["inv-live"] = _RunningJobStub()
+            self.assertEqual(store.delete_history("inv-live"), "running")
+            self.assertIn("inv-live", store.jobs)
 
     def test_request_context_falls_back_to_the_journal(self):
         with tempfile.TemporaryDirectory() as td:
