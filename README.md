@@ -11,9 +11,9 @@ line against disk, and separates verified findings from hypotheses.
 
 [![Release](https://img.shields.io/github/v/release/imbdy/Trace?style=for-the-badge&color=8faeff)](https://github.com/imbdy/Trace/releases)
 [![Platform](https://img.shields.io/badge/platform-Windows-20232a?style=for-the-badge&logo=windows)](https://github.com/imbdy/Trace/releases)
-[![Tests](https://img.shields.io/badge/tests-233%20passing-6fce95?style=for-the-badge)](https://github.com/imbdy/Trace/actions)
+[![Tests](https://img.shields.io/badge/tests-246%20passing-6fce95?style=for-the-badge)](https://github.com/imbdy/Trace/actions)
 
-**Current release: 0.4.3** · **Ollama + OpenAI-compatible providers**
+**Current release: 0.5.0** · **Review mode, severities, model discovery**
 
 </div>
 
@@ -43,8 +43,9 @@ verify it.
 ## Interface
 
 1. Open the Trace panel and enter a bug report, traceback, or question.
-2. Choose **Debug** for an evidence-backed diagnosis or **Explain** for a plain
-   explanation without a proposed fix.
+2. Choose **Debug** for an evidence-backed diagnosis, **Explain** for a plain
+   explanation without a proposed fix, or **Review** to audit code quality and
+   risk with per-finding severities.
 3. Optionally enable **Fix it for me**. Trace writes only after its verification
    gate passes and a `.trace-bak` backup is created.
 4. Watch the five-stage activity rail: capture, inspect, analyze, verify, report.
@@ -91,10 +92,11 @@ the renderer does not receive it. On supported systems, Trace persists the
 provider profile using Electron encrypted storage. The key field is cleared
 after saving and only a redacted status is shown.
 
-Saving stores the connection without making a test request. The settings panel
-distinguishes **Saved (not tested)** from **Connected (tested)** â€” use **Test
-connection** to probe the provider; unverified settings fail on the first chat
-or investigation.
+Saving stores the connection without making a test request. **Load models**
+asks the provider which models it offers and fills the picker; **Test
+connection** then probes the provider. The panel distinguishes **Saved (not
+tested)** from **Connected (tested)**; unverified settings fail on the first
+chat or investigation.
 
 ## Install the Windows release
 
@@ -216,7 +218,8 @@ Useful Electron flags are `--project-dir DIR`, `--backend-port N`,
 - Provider settings are saved without a test generation request.
 - Results history shows the newest 50 entries by default; **Show older**
   widens the view (and the search depth) up to the journal cap
-  (`TRACE_HISTORY_MAX`).
+  (`TRACE_HISTORY_MAX`). Deleting one entry or clearing the history only
+  removes Trace's saved verdict — project files are untouched.
 - `Open at line N` prefers `TRACE_EDITOR` or a known editor found on PATH
   (VS Code, Cursor, Sublime Text, Zed, Notepad++) and otherwise falls back to
   the OS default handler, where line jumping depends on editor integration.
