@@ -43,6 +43,18 @@
     return base ? base : 'trace-report';
   }
 
+  var MODE_TITLES = { debug: 'Debug', explain: 'Explain', review: 'Review' };
+  function modeTitle(value) {
+    var key = String(value || 'debug').trim().toLowerCase();
+    return MODE_TITLES[key] || 'Debug';
+  }
+
+  var SEVERITIES = { critical: 1, high: 1, medium: 1, low: 1, info: 1 };
+  function severityLabel(value) {
+    var key = String(value || '').trim().toLowerCase();
+    return SEVERITIES[key] ? key : '';
+  }
+
   function strings(list) {
     if (!Array.isArray(list)) return [];
     return list.filter(function (v) { return typeof v === 'string' && v.trim().length > 0; });
@@ -67,6 +79,8 @@
     var title = String(f.title || '').trim();
     var loc = locationLine(f);
     if (loc) lines.push(loc);
+    var severity = severityLabel(f.severity);
+    if (severity) lines.push('- Severity: ' + severity);
     var explanation = String(f.explanation || '').trim();
     if (explanation) lines.push('- Explanation: ' + explanation);
     var excerpt = String(f.code_excerpt || '').trim();
@@ -96,7 +110,7 @@
   function reportMarkdown(status) {
     var st = status && typeof status === 'object' ? status : {};
     var rep = st.report && typeof st.report === 'object' ? st.report : null;
-    var mode = String(st.investigation_type || 'debug') === 'explain' ? 'Explain' : 'Debug';
+    var mode = modeTitle(st.investigation_type);
     var out = [];
     out.push('# Trace report — ' + sanitizeFileBase(st.investigation_id) + ' (' + mode + ')', '');
 
@@ -205,5 +219,5 @@
     return out.join('\n') + '\n';
   }
 
-  module.exports = { reportMarkdown: reportMarkdown, sanitizeFileBase: sanitizeFileBase, fence: fence, diagnosisStamp: diagnosisStamp };
+  module.exports = { reportMarkdown: reportMarkdown, sanitizeFileBase: sanitizeFileBase, fence: fence, diagnosisStamp: diagnosisStamp, modeTitle: modeTitle };
 })();
