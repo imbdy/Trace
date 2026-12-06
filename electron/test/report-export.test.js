@@ -61,6 +61,26 @@ test('verified and unverified findings stay in separate sections with provenance
   assert.match(md, /- Location: app\/window\.py:3$/m);
 });
 
+test('review mode and finding severity are mirrored honestly', () => {
+  const md = X.reportMarkdown({
+    ...doneStatus,
+    investigation_type: 'review',
+    report: {
+      ...doneStatus.report,
+      findings: [
+        { ...doneStatus.report.findings[0], severity: 'High' },
+        { ...doneStatus.report.findings[1], severity: 'bogus' },
+      ],
+    },
+  });
+  assert.match(md, /# Trace report — inv-abc123 \(Review\)/);
+  assert.match(md, /- Severity: high/);
+  // An unknown severity is omitted, never printed as if it were real.
+  assert.doesNotMatch(md, /- Severity: bogus/);
+  assert.equal(X.modeTitle('review'), 'Review');
+  assert.equal(X.modeTitle('nonsense'), 'Debug');
+});
+
 test('empty optionals are omitted, never invented', () => {
   const md = X.reportMarkdown({
     investigation_id: 'inv-x',
