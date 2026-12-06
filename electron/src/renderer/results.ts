@@ -30,7 +30,7 @@ function appHeader(status: RendererStatus): HTMLElement {
   if (Number.isFinite(ts)) sub.title = `Issued ${new Date(ts).toISOString()} (UTC)`;
   brand.append(el("span", "brand-mark", "✦"), el("span", "brand-name", "Trace"), sub);
   const state = status.status === "done" ? "Ready" : status.status === "running" ? "Working" : "Needs attention";
-  const mode = String(status.investigation_type || "debug") === "explain" ? "Explain" : "Debug";
+  const mode = modeTitle(status.investigation_type);
   const side = el("div", "header-side");
   side.append(el("span", `state-pill ${status.status}`, state),
     el("span", `state-pill mode-${String(status.investigation_type || "debug")}`, mode),
@@ -78,7 +78,45 @@ function historyBar(): HTMLElement {
   const search = el("input", "history-search") as HTMLInputElement;
   search.placeholder = "Search…"; search.type = "search";
   search.setAttribute("aria-label", "Search past investigations");
-  head.appendChild(search); bar.appendChild(head);
+  // Deleting is destructive, so "Clear all" is a two-step control: the first
+  // click arms it, the second within a few seconds performs the clear.
+  const clear = el("button", "history-clear", "Clear all") as HTMLButtonElement;
+  clear.title = "Delete every saved investigation";
+  const resetClear = (): void => {
+    clearArmed = false;
+    clear.disabled = false;
+    clear.classList.remove("armed");
+    clear.textContent = "Clear all";
+  };
+  let clearArmed = false;
+  let clearTimer: ReturnType<typeof setTimeout> | null = null;
+  clear.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    if (!clearArmed) {
+      clearArmed = true;
+      clear.classList.add("armed");
+      clear.textContent = "Confirm clear";
+      if (clearTimer !== null) clearTimeout(clearTimer);
+      clearTimer = setTimeout(resetClear, 4000);
+      return;
+    }
+    if (clearTimer !== null) clearTimeout(clearTimer);
+    clearArmed = false;
+    clear.disabled = true;
+    clear.textContent = "Clearing…";
+    const res = await window.trace.clearHistory().catch(() => null);
+    if (!res || res.ok !== true) {
+      clear.textContent = "Clear failed";
+      setTimeout(resetClear, 2400);
+      return;
+    }
+    clear.textContent = "Cleared";
+    setTimeout(resetClear, 1400);
+    void refresh();
+  });
+  const tools = el("div", "history-tools");
+  tools.append(search, clear);
+  head.appendChild(tools); bar.appendChild(head);
   const list = el("div", "history-list");
   // Out-of-order guard: every refresh gets a token; stale responses are
   // dropped instead of overwriting a newer view.
@@ -101,20 +139,43 @@ function historyBar(): HTMLElement {
     if (!entries.length) { list.appendChild(el("span", "muted", "No past investigations yet.")); return; }
     for (const item of entries) {
       if (!item || typeof item !== "object") continue;
-      const id = asString((item as Record<string, unknown>).investigation_id);
-      if (!id) continue;
-      const button = el("button", "history-item") as HTMLButtonElement;
       const o = item as Record<string, unknown>;
+      const id = asString(o.investigation_id);
+      if (!id) continue;
+      const card = el("div", "history-card");
+      const button = el("button", "history-item") as HTMLButtonElement;
       const summary = asString(o.summary).trim() ? asString(o.summary) : "Investigation";
       // Contract timestamps are seconds; clamp a stray ms value instead of
-      // rendering a year-50000 date.
+      // rendering a year-50000 date. The mode is part of the entry's identity.
       const ts = typeof o.created_at === "number"
         ? (o.created_at > 1e12 ? o.created_at : o.created_at * 1000)
         : NaN;
       const date = Number.isFinite(ts) ? new Date(ts).toLocaleString() : "";
-      button.append(el("span", "history-summary", summary), el("span", "history-date", date));
+      const meta = [modeTitle(o.investigation_type), date].filter(Boolean).join(" · ");
+      button.append(el("span", "history-summary", summary), el("span", "history-date", meta));
       button.addEventListener("click", () => void window.trace.showHistory(id));
-      list.appendChild(button);
+      const del = el("button", "history-delete", "×") as HTMLButtonElement;
+      del.title = `Delete "${summary}" from history`;
+      del.setAttribute("aria-label", `Delete "${summary}" from history`);
+      del.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        del.disabled = true;
+        del.textContent = "…";
+        const res = await window.trace.deleteHistory(id).catch(() => null);
+        if (!res || res.ok !== true) {
+          del.textContent = "!";
+          del.title = (res && (res.error || res.reason)) || "Could not delete";
+          setTimeout(() => {
+            del.disabled = false;
+            del.textContent = "×";
+            del.title = `Delete "${summary}" from history`;
+          }, 2400);
+          return;
+        }
+        void refresh();
+      });
+      card.append(button, del);
+      list.appendChild(card);
     }
     if (entries.length >= visible) {
       const more = el("button", "history-more", "Show older") as HTMLButtonElement;
@@ -148,6 +209,17 @@ function asString(v: unknown): string {
   return typeof v === "string" ? v : "";
 }
 
+function modeTitle(value: unknown): string {
+  const key = asString(value).trim().toLowerCase() || "debug";
+  return key === "explain" ? "Explain" : key === "review" ? "Review" : "Debug";
+}
+
+const SEVERITIES = ["critical", "high", "medium", "low", "info"];
+function normalizeSeverity(value: unknown): string {
+  const key = asString(value).trim().toLowerCase();
+  return SEVERITIES.includes(key) ? key : "";
+}
+
 function asStringList(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
@@ -168,6 +240,8 @@ function normalizeFinding(raw: unknown): RendererFinding | null {
     confidence: asString(o.confidence) || "medium",
     verified: o.verified === true,
   };
+  const severity = normalizeSeverity(o.severity);
+  if (severity) f.severity = severity;
   const git = asString(o.git_context);
   if (git) f.git_context = git;
   return f;
@@ -393,8 +467,11 @@ function findingCard(f: RendererFinding): HTMLElement {
   card.setAttribute("data-finding", f.verified ? "verified" : "hypothesis");
   const top = el("div", "top");
   top.appendChild(el("span", "title", f.title || "Finding"));
-  top.appendChild(el("span", f.verified ? "verified" : "unverified",
+  const badges = el("div", "top-badges");
+  if (f.severity) badges.appendChild(el("span", `severity sev-${f.severity}`, f.severity));
+  badges.appendChild(el("span", f.verified ? "verified" : "unverified",
     f.verified ? "✓ verified" : "unverified — hypothesis"));
+  top.appendChild(badges);
   card.appendChild(top);
 
   const loc = el("div", "loc");

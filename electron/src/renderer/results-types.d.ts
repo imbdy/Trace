@@ -5,6 +5,7 @@ interface RendererFinding {
   title: string; file_path: string; start_line: number; end_line: number;
   code_excerpt: string; explanation: string; evidence: string;
   confidence: string; verified: boolean;
+  severity?: string;
   git_context?: string;
 }
 interface RendererFix {
@@ -31,8 +32,7 @@ interface RendererStatus {
   investigation_id: string;
   status: "running" | "done" | "error" | "cancelled";
   progress: number; stage: string;
-  // "debug" (default) or "explain": tailors the verdict view (no fix/apply
-  // sections when there is no fix).
+  // "debug" (default), "explain" or "review": labels the verdict view.
   investigation_type: string;
   report?: RendererReport | null;
   error?: { code: string; message: string; hint?: string } | null;
@@ -48,6 +48,8 @@ interface TraceWindowBridge {
     Promise<{ ok: boolean; reply?: string; reason?: string; error?: string }>;
   history: (query?: string, limit?: number) => Promise<Record<string, unknown>[] | null>;
   showHistory: (id: string) => Promise<{ ok: boolean; reason?: string }>;
+  deleteHistory: (id: string) => Promise<{ ok: boolean; reason?: string; error?: string }>;
+  clearHistory: () => Promise<{ ok: boolean; removed?: number; reason?: string; error?: string }>;
   onReport: (cb: (status: unknown) => void) => void;
 }
 interface Window { trace: TraceWindowBridge }
