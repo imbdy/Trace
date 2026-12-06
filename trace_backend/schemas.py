@@ -16,6 +16,28 @@ def _now() -> float:
     return time.time()
 
 
+# Advisory finding severity, most-to-least urgent. Kept as a small closed
+# vocabulary so a stray model string can never reach the UI unnormalised.
+SEVERITIES: tuple[str, ...] = ("critical", "high", "medium", "low", "info")
+
+
+def normalize_severity(value, default: str = "medium") -> str:
+    """Coerce a model/client severity to one of :data:`SEVERITIES`.
+
+    Case/whitespace tolerant; aliases ``error``/``warning``/``note`` map onto
+    the closest level. Unknown values fall back to ``default``.
+    """
+    text = str(value or "").strip().lower()
+    if text in SEVERITIES:
+        return text
+    return {
+        "err": "high", "error": "high", "fatal": "critical",
+        "warn": "medium", "warning": "medium", "moderate": "medium",
+        "minor": "low", "note": "info", "informational": "info",
+        "suggestion": "info", "trivial": "info",
+    }.get(text, default)
+
+
 def _as_bool(value) -> bool:
     """Boolean coercion that cannot be fooled by strings.
 
@@ -35,6 +57,15 @@ def _as_bool(value) -> bool:
         if v in ("false", "0", "no", "off", "", "none", "null"):
             return False
     return False
+
+
+INVESTIGATION_TYPES: tuple[str, ...] = ("debug", "explain", "review")
+
+
+def _investigation_type(value) -> str:
+    """Only the three supported modes reach the engine; anything else is debug."""
+    text = str(value or "debug").strip().lower()
+    return text if text in INVESTIGATION_TYPES else "debug"
 
 
 @dataclass
@@ -61,10 +92,12 @@ class InvestigationRequest:
     # runs the project's allowlisted test command and includes the output as
     # evidence. Project scripts are never executed.
     run_tests: bool = False
-    # Investigation type: "debug" (default) runs the standard error-focused
+    # Investigation type. "debug" (default) runs the standard error-focused
     # pipeline; "explain" explains how the code works instead of debugging an
-    # error (skips error extraction, uses a code-explanation prompt).
-    investigation_type: str = "debug"  # "debug" | "explain"
+    # error (skips error extraction, uses a code-explanation prompt); "review"
+    # performs a code review (quality, risks, maintainability) and may report
+    # issues with severities even without a crash to anchor on.
+    investigation_type: str = "debug"  # "debug" | "explain" | "review"
 
     def validate(self) -> list[str]:
         problems: list[str] = []
@@ -90,11 +123,9 @@ class InvestigationRequest:
             follow_up_of=data.get("follow_up_of"),
             auto_fix=_as_bool(data.get("auto_fix", False)),
             run_tests=_as_bool(data.get("run_tests", False)),
-            # Unknown types are confessed as "debug" fallback rather than
-            # leaking an arbitrary string into the engine's dispatch.
-            investigation_type=("explain"
-                                if str(data.get("investigation_type", "debug")).strip().lower()
-                                == "explain" else "debug"),
+            # Known types pass through; anything else falls back to "debug"
+            # rather than leaking an arbitrary string into the engine dispatch.
+            investigation_type=_investigation_type(data.get("investigation_type")),
         )
 
     def to_dict(self) -> dict:
@@ -124,6 +155,9 @@ class Finding:
     evidence: str = ""
     confidence: str = "low"  # low | medium | high
     verified: bool = False
+    # Advisory urgency, normalised to SEVERITIES. Always present so the UI
+    # never has to invent a colour for a finding that lacked one.
+    severity: str = "medium"
     # Grounded version-control context ("last changed in commit …"), populated
     # by the engine for verified findings only; empty when git is unavailable,
     # the dir is not a repo, or the location could not be verified.
@@ -201,9 +235,10 @@ class InvestigationStatus:
     stage: str = ""
     report: dict | None = None
     error: dict | None = None
-    # "debug" (default, error-focused pipeline) or "explain" (code-explanation
-    # pipeline): echoed from the request so frontends can tailor the verdict
-    # view (e.g. hide fix/apply sections when there is no fix).
+    # "debug" (default, error-focused pipeline), "explain" (code-explanation
+    # pipeline) or "review" (code review): echoed from the request so frontends
+    # can tailor the verdict view (e.g. hide fix/apply sections when there is
+    # no fix).
     investigation_type: str = "debug"
 
     def to_dict(self) -> dict:

@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from .project_inspector import resolve_within_root
-from .schemas import Finding, InvestigationReport, RecommendedFix
+from .schemas import Finding, InvestigationReport, RecommendedFix, normalize_severity
 
 # Bounds for one finding's excerpt in the report. Without a cap, a malformed
 # model citation (e.g. lines 1-100000 of a huge file) floods the report and
@@ -228,6 +228,9 @@ def sanitize_report(root: Path | None, report: InvestigationReport) -> Investiga
     """Verify every finding; label (never invent) unverified references."""
     warnings = list(report.warnings)
     for f in report.findings:
+        # A hand-built or recalled finding may still carry a stray severity;
+        # normalise it to the closed vocabulary before it reaches the UI.
+        f.severity = normalize_severity(f.severity)
         before = f.verified
         verify_finding(root, f)
         if not f.verified and before is False:
