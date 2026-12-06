@@ -26,6 +26,8 @@ AMBER = "#e0c05b"
 RED = "#ff8a8a"
 CODE_BG = "#070a10"
 CONF_COLORS = {"high": GREEN, "medium": AMBER, "low": MUTED}
+SEV_COLORS = {"critical": RED, "high": RED, "medium": AMBER,
+              "low": GREEN, "info": MUTED}
 
 KEYWORDS = ("def|class|return|if|elif|else|for|while|import|from|as|with|try|"
             "except|finally|raise|assert|pass|break|continue|lambda|yield|await|"
@@ -153,15 +155,19 @@ class ResultsWindowManager:
             self._banner(B, view.banner, RED if view.status == "error" else AMBER)
             return
         is_explain = view.investigation_type == "explain"
+        is_review = view.investigation_type == "review"
         # header
-        self._h1(B, "Overview" if is_explain else "Diagnosis")
+        self._h1(B, "Overview" if is_explain else
+                 "Review notes" if is_review else "Diagnosis")
         self._badge_row(B, f"confidence: {view.confidence}",
                         CONF_COLORS.get(view.confidence, MUTED))
         if is_explain:
             self._badge_row(B, "explain mode", AMBER)
+        elif is_review:
+            self._badge_row(B, "review mode", ACCENT)
         self._para(B, view.summary)
         self._h2(B, "What this code does" if is_explain else
-                 "Most likely root cause")
+                 "Review focus" if is_review else "Most likely root cause")
         self._para(B, view.root_cause)
         if view.confidence_rationale:
             self._h2(B, "Why — evidence")
@@ -174,6 +180,10 @@ class ResultsWindowManager:
         elif is_explain:
             self._para(B, "No verified code locations — the explanation covers "
                           "the code in general rather than specific lines.",
+                       muted=True)
+        elif is_review:
+            self._para(B, "No verified source locations — the review did not "
+                          "pin a concern to a file and line.",
                        muted=True)
         else:
             self._para(B, "No verified source locations. The evidence was not "
@@ -189,6 +199,9 @@ class ResultsWindowManager:
             self._h1(B, "Proposed solution")
             if view.fix_description:
                 self._para(B, view.fix_description)
+            elif is_review:
+                self._para(B, "No fix proposed — the review found no change "
+                              "that warrants a patch.", muted=True)
             elif not is_explain:
                 self._para(B, "No fix proposed — the evidence does not support one yet.",
                            muted=True)
@@ -283,6 +296,11 @@ class ResultsWindowManager:
         tk.Label(top, text="verified" if verified else "unverified — hypothesis",
                  bg=PANEL, fg=GREEN if verified else AMBER,
                  font=("Segoe UI", 9, "bold")).pack(side="right")
+        if getattr(f, "severity", ""):
+            tk.Label(top, text=f.severity.upper(),
+                     bg=PANEL, fg=SEV_COLORS.get(f.severity, MUTED),
+                     font=("Segoe UI", 8, "bold")).pack(side="right",
+                                                        padx=(0, 8))
         loc = tk.Frame(card, bg=PANEL)
         loc.pack(fill="x", padx=10)
         link = tk.Label(loc, text=f.location_label, bg=PANEL, fg=ACCENT,

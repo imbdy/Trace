@@ -248,7 +248,8 @@ class Companion:
         mode_row.pack(fill="x", pady=(8, 0))
         tk.Label(mode_row, text="Mode:", bg=PANEL_BG, fg=MUTED,
                  font=("Segoe UI", 8)).pack(side="left")
-        for value, label in (("debug", "Debug"), ("explain", "Explain")):
+        for value, label in (("debug", "Debug"), ("explain", "Explain"),
+                             ("review", "Review")):
             rb = tk.Radiobutton(mode_row, text=label, value=value,
                                 variable=self.investigation_type_var,
                                 bg=PANEL_BG, fg=TEXT_FG, selectcolor=PANEL_BG,
