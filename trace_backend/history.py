@@ -40,6 +40,7 @@ def _summary(payload: dict) -> dict:
         "finding_count": len(findings),
         "verified_count": verified,
         "project_dir": str(req.get("project_dir", "") or ""),
+        "investigation_type": str(req.get("investigation_type") or "debug"),
         "request_text_preview": str(req.get("request_text_preview", "") or "")[:300],
         # Report first (it is the record of truth), then the request, so a
         # follow-up that errored before producing a report still shows its link.
@@ -107,6 +108,36 @@ class HistoryJournal:
                 summaries.append(_summary(data))
         summaries.sort(key=lambda d: d.get("created_at") or 0, reverse=True)
         return summaries[: max(0, int(limit))]
+
+    def delete(self, inv_id: str) -> bool:
+        """Remove one stored investigation. False when it was not there."""
+        if not inv_id:
+            return False
+        p = self._path(inv_id)
+        try:
+            with self.lock:
+                if not p.exists():
+                    return False
+                p.unlink()
+            return True
+        except OSError:
+            return False
+
+    def clear(self) -> int:
+        """Delete every stored investigation; return how many were removed."""
+        try:
+            files = list(self.dir.glob("*.json"))
+        except OSError:
+            return 0
+        removed = 0
+        with self.lock:
+            for f in files:
+                try:
+                    f.unlink()
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
 
     def _prune(self) -> None:
         """Keep only the newest ``max_entries`` files (by mtime)."""

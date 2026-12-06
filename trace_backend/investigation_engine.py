@@ -69,6 +69,7 @@ from .schemas import (
     ProgressEvent,
     RecommendedFix,
     new_investigation_id,
+    normalize_severity,
 )
 from .screenshot_service import (
     ScreenshotCaptureError,
@@ -91,10 +92,11 @@ SYSTEM_PROMPT = """You are Trace, a careful debugging assistant. Analyze the pro
 test output) and return ONLY valid JSON with this exact schema:
 {"summary": str, "root_cause": str, "confidence": "low"|"medium"|"high",
  "confidence_rationale": str, "findings": [{"title": str, "file_path": str, \
-"start_line": int, "end_line": int, "explanation": str, "evidence": str}],
+"start_line": int, "end_line": int, "severity": "critical"|"high"|"medium"|"low"|"info", \
+"explanation": str, "evidence": str}],
  "recommended_fix": {"description": str, "diff": str, "rationale": str},
  "alternative_hypotheses": [str], "needs_more_info": [str], "evidence_summary": str}
-Rules: only cite file paths and line numbers that appear in the provided FILE excerpts, \
+Rules: give every finding a severity. Only cite file paths and line numbers that appear in the provided FILE excerpts, \
 error stack frames, SEARCH HITS, test failure anchors, or their outlines. The PROJECT TREE / \
 RECENTLY MODIFIED / CONFIG CHECKS sections list what was actually read from disk — cite those \
 paths the same way when the bug involves file naming or configuration. Never invent paths, line \
@@ -109,15 +111,38 @@ EXPLAIN_SYSTEM_PROMPT = """You are Trace, a careful code-explanation assistant. 
 excerpts and return ONLY valid JSON with this exact schema:
 {"summary": str, "root_cause": str, "confidence": "low"|"medium"|"high",
  "confidence_rationale": str, "findings": [{"title": str, "file_path": str,
- "start_line": int, "end_line": int, "explanation": str, "evidence": str}],
+ "start_line": int, "end_line": int, "severity": "critical"|"high"|"medium"|"low"|"info",
+ "explanation": str, "evidence": str}],
  "recommended_fix": {"description": str, "diff": str, "rationale": str},
  "alternative_hypotheses": [str], "needs_more_info": [str], "evidence_summary": str}
 Rules: Explain what the code does, how it works, and any notable behavior or
-potential issues. Only cite file paths and line numbers that appear in the
-provided FILE excerpts. Never invent paths, line numbers, or behavior. If
-evidence is insufficient, set confidence to "low" and explain what is known
-vs uncertain. The "root_cause" field should describe the purpose/intent of
-the code (not a bug). Do not propose fixes unless there is a clear bug."""
+potential issues. Give every finding a severity (use "info" for purely
+descriptive observations). Only cite file paths and line numbers that appear
+in the provided FILE excerpts. Never invent paths, line numbers, or behavior.
+If evidence is insufficient, set confidence to "low" and explain what is
+known vs uncertain. The "root_cause" field should describe the purpose/intent
+of the code (not a bug). Do not propose fixes unless there is a clear bug."""
+
+
+REVIEW_SYSTEM_PROMPT = """You are Trace, a careful code-review assistant. Analyze the provided code \
+excerpts and return ONLY valid JSON with this exact schema:
+{"summary": str, "root_cause": str, "confidence": "low"|"medium"|"high",
+ "confidence_rationale": str, "findings": [{"title": str, "file_path": str,
+ "start_line": int, "end_line": int, "severity": "critical"|"high"|"medium"|"low"|"info",
+ "explanation": str, "evidence": str}],
+ "recommended_fix": {"description": str, "diff": str, "rationale": str},
+ "alternative_hypotheses": [str], "needs_more_info": [str], "evidence_summary": str}
+Rules: perform a focused review covering correctness, robustness, readability,
+maintainability, and clear risks. Give every finding a severity (critical =
+data loss/crash/security, high = likely bug, medium = real but contained issue,
+low = minor, info = observation). A finding MAY be a code-quality concern
+rather than a crash; when there is no error to anchor on, still ground every
+claim in the cited lines. Only cite file paths and line numbers that appear in
+the provided FILE excerpts. Never invent paths, line numbers, behavior, or
+issues. If evidence is insufficient, set confidence to "low" and put what to
+inspect next in needs_more_info. In "root_cause" describe the overarching
+weakness (or state that the code is broadly sound). Propose a fix only when a
+concrete change is justified."""
 
 
 def _check_cancelled(cancel: threading.Event | None):
@@ -131,10 +156,12 @@ checked against the real files), a FOLLOW-UP QUESTION, and — when available �
 re-read from disk with numbered lines. Return ONLY valid JSON with this exact schema:
 {"summary": str, "root_cause": str, "confidence": "low"|"medium"|"high",
   "confidence_rationale": str, "findings": [{"title": str, "file_path": str,
-  "start_line": int, "end_line": int, "explanation": str, "evidence": str}],
+  "start_line": int, "end_line": int, "severity": "critical"|"high"|"medium"|"low"|"info",
+  "explanation": str, "evidence": str}],
   "recommended_fix": {"description": str, "diff": str, "rationale": str},
   "alternative_hypotheses": [str], "needs_more_info": [str], "evidence_summary": str}
-Rules: answer the FOLLOW-UP QUESTION, not the original request. Only cite file paths and line \
+Rules: answer the FOLLOW-UP QUESTION, not the original request. Give every finding a \
+severity. Only cite file paths and line \
 numbers that appear in the numbered FILE excerpts or in prior findings marked verified=true. Never \
 invent paths, line numbers, compiler output, or test results. If the question cannot be answered \
 from the evidence, set confidence to "low", separate what is known from what is uncertain, and put \
@@ -638,7 +665,7 @@ class AgentState:
     inv_id: str
     cancel: threading.Event | None
     emit: Callable[[str, str], None]
-    mode: str = "debug"  # "debug" | "explain"
+    mode: str = "debug"  # "debug" | "explain" | "review"
     # capture fan-out results
     shot: ScreenshotResult | None = None
     # The screenshot branch records its result here the instant it exists, so
@@ -674,7 +701,8 @@ REPAIR_SYSTEM_PROMPT = """You are Trace. Your previous reply was not valid JSON.
 Return ONLY valid JSON with this exact schema and nothing else (no prose, no code fences):
 {"summary": str, "root_cause": str, "confidence": "low"|"medium"|"high",
  "confidence_rationale": str, "findings": [{"title": str, "file_path": str,
- "start_line": int, "end_line": int, "explanation": str, "evidence": str}],
+ "start_line": int, "end_line": int, "severity": "critical"|"high"|"medium"|"low"|"info",
+ "explanation": str, "evidence": str}],
  "recommended_fix": {"description": str, "diff": str, "rationale": str},
  "alternative_hypotheses": [str], "needs_more_info": [str], "evidence_summary": str}
 Grounding rules are unchanged: only cite file paths and line numbers that appeared in the \
@@ -685,9 +713,10 @@ confidence "low" and empty findings — never free text."""
 def _node_receive(state: AgentState) -> str:
     """Validate the request; abort honestly when it is unusable."""
     _check_cancelled(state.cancel)
-    is_explain = state.mode == "explain"
-    state.emit("receive", "Received code explanation request." if is_explain
-               else "Received debugging request.")
+    state.emit("receive", {
+        "explain": "Received code explanation request.",
+        "review": "Received code review request.",
+    }.get(state.mode, "Received debugging request."))
     problems = state.request.validate()
     if problems:
         state.report = InvestigationReport(
@@ -795,10 +824,11 @@ def _node_project_root(state: AgentState) -> str:
 
 
 def _node_extract(state: AgentState) -> str:
-    """Stack-trace extraction — skipped (honestly) in explain mode."""
+    """Stack-trace extraction — skipped (honestly) unless debugging a crash."""
     _check_cancelled(state.cancel)
-    if state.mode == "explain":
-        state.emit("error_extract", "Skipping error extraction (explain mode).")
+    if state.mode != "debug":
+        state.emit("error_extract",
+                   f"Skipping error extraction ({state.mode} mode).")
         return "read"
     state.emit("error_extract", "Extracting error message and stack trace…")
     combined_text = "\n\n".join(t for t in [
@@ -811,14 +841,14 @@ def _node_extract(state: AgentState) -> str:
 def _node_read(state: AgentState) -> str:
     _check_cancelled(state.cancel)
     state.emit("read_files", f"Reading relevant files under {state.root}…")
-    is_explain = state.mode == "explain"
-    if not is_explain:
+    # Error frames only exist for a crash: explain/review never extract them.
+    if state.mode == "debug":
         _read_frame_files(state.root, state.error, state.seen, state.files,
                           state.read_notes, state.config.max_file_bytes,
                           state.cancel)
     query = state.request.request_text + (
         " " + state.error.message
-        if not is_explain and state.error.message else "")
+        if state.mode == "debug" and state.error.message else "")
     _read_candidate_files(state.root, query, state.seen, state.files,
                           state.config.max_file_bytes, state.cancel)
     if not state.files:
@@ -840,10 +870,11 @@ def _branch_diagnostics(state: AgentState) -> tuple:
 
 
 def _branch_tests(state: AgentState) -> tuple:
-    """Allowlisted test run — independent subprocess; debug mode only.
+    """Allowlisted test run — independent subprocess; debug/review only.
 
     Explain mode must never reach the runner (the engine keeps
-    understanding separate from verification).
+    understanding separate from verification); review may run opt-in tests
+    because a failing suite is directly relevant to code quality.
     """
     if state.mode != "explain" and state.request.run_tests:
         try:
@@ -946,7 +977,6 @@ def _stream_thinker(emit: Callable[[str, str], None]) -> Callable[[str], None]:
 def _node_analyze(state: AgentState) -> str:
     """Assemble the evidence bundle and ask the model for a structured verdict."""
     state.emit("model_analysis", "Thinking through the evidence…")
-    is_explain = state.mode == "explain"
     bundle = build_model_context(
         request_text=state.request.request_text, error=state.error,
         files=state.files, diagnostics=state.diagnostics,
@@ -958,13 +988,20 @@ def _node_analyze(state: AgentState) -> str:
         if extra:
             bundle = (bundle + "\n\n---\n\n"
                       + redact_secrets(extra))[:state.config.max_context_chars]
-    if is_explain:
+    if state.mode == "explain":
         user_prompt = (bundle + "\n\n---\n\n"
                        "Explain the code above and return ONLY the JSON report. "
                        "Describe what the code does, how it works, and any "
                        "notable behavior or potential issues. Do not invent "
                        "file paths or line numbers.")
         system_prompt = EXPLAIN_SYSTEM_PROMPT
+    elif state.mode == "review":
+        user_prompt = (bundle + "\n\n---\n\n"
+                       "Review the code above and return ONLY the JSON report. "
+                       "Report concrete issues and risks with a severity each, "
+                       "and note strengths where the code is sound. Do not "
+                       "invent file paths, line numbers, or issues.")
+        system_prompt = REVIEW_SYSTEM_PROMPT
     else:
         user_prompt = (bundle + "\n\n---\n\n"
                        "Analyze the evidence above and return ONLY the JSON report. "
@@ -1455,6 +1492,7 @@ class InvestigationEngine:
                         evidence=str(f.get("evidence", ""))[:4000],
                         confidence=str(f.get("confidence", "low")).lower()
                         if str(f.get("confidence", "")).lower() in ("low", "medium", "high") else "low",
+                        severity=normalize_severity(f.get("severity", "medium")),
                     ))
                 except (ValueError, TypeError):
                     continue
