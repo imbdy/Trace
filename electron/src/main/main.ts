@@ -659,11 +659,14 @@ function setupIpc(): void {
     const model = String(raw && raw.model || "").trim().slice(0, 200);
     const apiBase = String(raw && raw.api_base || "").trim().slice(0, 500);
     const enteredKey = String(raw && raw.api_key || "").trim().slice(0, 1000);
-    const apiKey = enteredKey || (savedProviderProfile?.api_key || "");
+    const savedBase = (savedProviderProfile?.api_base || "").replace(/\/+$/, "");
+    const sameEndpoint = provider === savedProviderProfile?.provider &&
+      apiBase.replace(/\/+$/, "") === savedBase;
+    const apiKey = enteredKey || (sameEndpoint ? savedProviderProfile?.api_key || "" : "");
     if (!model) return { ok: false, reason: "model_required" };
     try {
       const out = await api.configureProvider({ provider, model, api_base: apiBase, api_key: apiKey });
-      savedProviderProfile = { provider, model, api_base: apiBase, api_key: apiKey };
+      savedProviderProfile = { provider, model, api_base: String(out.api_base), api_key: apiKey };
       saveProviderProfile(savedProviderProfile);
       return { ok: true, config: out };
     } catch (e) {
@@ -684,7 +687,7 @@ function setupIpc(): void {
       provider: raw && raw.provider === "openai-compatible" ? "openai-compatible" : "ollama",
       model: String(raw && raw.model || "").trim().slice(0, 200),
       api_base: String(raw && raw.api_base || "").trim().slice(0, 500),
-      api_key: String(raw && raw.api_key || "").trim().slice(0, 1000),
+      api_key: String(raw && raw.api_key || "").trim().slice(0, 1000) || undefined,
     };
     if (!probe.model) return { ok: false as const, error: "Model is required to test the connection." };
     try {
@@ -704,7 +707,7 @@ function setupIpc(): void {
     const candidate = {
       provider: raw && raw.provider === "openai-compatible" ? "openai-compatible" : "ollama",
       api_base: String(raw && raw.api_base || "").trim().slice(0, 500),
-      api_key: String(raw && raw.api_key || "").trim().slice(0, 1000),
+      api_key: String(raw && raw.api_key || "").trim().slice(0, 1000) || undefined,
     };
     try {
       const out = await api.listModels(candidate) as { ok?: boolean; models?: unknown; error?: string };
@@ -993,7 +996,10 @@ async function startup(): Promise<void> {
   const okBackend = await backend.ensure(__dirname);
   savedProviderProfile = loadProviderProfile();
   if (okBackend && savedProviderProfile && savedProviderProfile.model) {
-    try { await api.configureProvider(savedProviderProfile); } catch { /* UI reports disconnected */ }
+    try {
+      const config = await api.configureProvider(savedProviderProfile);
+      savedProviderProfile.api_base = String(config.api_base);
+    } catch { /* UI reports disconnected */ }
   }
   charWin = createCharacter();
   resultsWin = createResults();

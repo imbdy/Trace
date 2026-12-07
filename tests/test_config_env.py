@@ -1,6 +1,8 @@
 """Tests: config knobs, .env loading rules, and the agent-iteration budget."""
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -110,6 +112,7 @@ class TestConfigEnv(unittest.TestCase):
             ("TRACE_BIND_PORT", "70000"),
             ("TRACE_CONNECT_TIMEOUT_S", "0"),
             ("TRACE_READ_TIMEOUT_S", "99999"),
+            ("TRACE_READ_TIMEOUT_S", "nan"),
         ]
         for key, value in bad:
             with self.subTest(key=key):
@@ -119,6 +122,25 @@ class TestConfigEnv(unittest.TestCase):
                         with self.assertRaises(ValueError) as ctx:
                             TraceConfig.from_env()
                 self.assertIn(key, str(ctx.exception))
+
+    def test_backend_module_reports_invalid_configuration_without_traceback(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "trace_backend"],
+            env={**os.environ, "TRACE_BIND_PORT": "abc"},
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("TRACE_BIND_PORT must be an integer", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_provider_urls_validate_authority_and_path(self):
+        for base in ("http://", "http://localhost:", "http://localhost:65536",
+                     "http://local host", "http://@localhost", "http://localhost?",
+                     "http://localhost/#", "http://localhost/api", "///"):
+            with self.subTest(base=base):
+                self.assertTrue(TraceConfig(api_base=base).validate())
+        self.assertEqual(TraceConfig(api_base="http://[::1]:11434/").validate(), [])
+        self.assertEqual(TraceConfig(provider="openai-compatible",
+                                     api_base="https://provider.example/v1/").validate(), [])
 
 
 class TestIterationBudget(unittest.TestCase):

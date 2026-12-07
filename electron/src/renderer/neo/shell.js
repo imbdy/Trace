@@ -471,7 +471,13 @@
   wire('provider-test', testProvider);
   wire('provider-models', loadModels);
   var providerKind = document.getElementById('provider-kind');
-  if (providerKind) providerKind.addEventListener('change', providerKindChanged);
+  if (providerKind) providerKind.addEventListener('change', function () {
+    ['provider-model', 'provider-base', 'provider-key'].forEach(function (id) {
+      var input = document.getElementById(id);
+      if (input) input.value = '';
+    });
+    providerKindChanged();
+  });
   wire('chat-send', function () { chatSend(); });
   // Submit/cancel go through TraceDriver (trace.js), never straight to the
   // bridge: the driver owns `running`, which is what enables Cancel while an

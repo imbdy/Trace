@@ -1,8 +1,10 @@
 # Trace Frontend Communication Contract (v1)
 
-Base URL: `http://127.0.0.1:{port}/api/v1` (loopback only). All bodies are JSON.
-Requests must target a loopback `Host` for the configured port; unexpected
-`Origin` headers are rejected with `403` (no browser CORS support). Error shape:
+The loopback base URL is `http://127.0.0.1:{port}/api/v1`. Requests need a
+single loopback `Host` header for the configured port. When present, `Origin`
+must match `http://` followed by that host and port. JSON request bodies are
+UTF-8 objects. The server returns `400` for malformed bodies, `408` when
+reading a body times out, and `413` for bodies over 1 MiB. Errors use this envelope.
 `{"error": {"code": "...", "message": "...", "hint": "..."}}`.
 
 ## POST /api/v1/investigations → 202
@@ -226,8 +228,9 @@ substituted per-token, never shell-run), else a known editor found on PATH
 OS default handler.
 
 - Request must include `path` and either `investigation_id` or `project_dir`.
-  When `investigation_id` is provided, the allowed project root is resolved
-  from that investigation's recorded request context.
+  When `investigation_id` is provided, Trace uses the project root recorded in
+  the report. Older reports use the project hint recorded with the request.
+  Relative paths are resolved from that root.
 - The target is resolved and must exist as a file inside the approved project
   root. Missing targets, directories, or out-of-root paths are rejected.
 - Success responses carry `{"ok": true, "path": ..., "line": ..., "editor": "VS Code",

@@ -16,6 +16,7 @@ from trace_backend.ollama_client import (
     OllamaConnectionError,
     OllamaError,
     OllamaModelNotFoundError,
+    OllamaResponseTooLargeError,
     OllamaTimeoutError,
 )
 
@@ -32,8 +33,8 @@ class FakeResp:
     def read(self, *a):
         return self._buf.read(*a) if a else self._buf.read()
 
-    def readline(self):
-        return self._buf.readline()
+    def readline(self, size=-1):
+        return self._buf.readline(size)
 
     def close(self):
         pass
@@ -118,7 +119,7 @@ class TestOllamaClient(unittest.TestCase):
         client = OllamaClient(_cfg())
 
         class DroppingResp(FakeResp):
-            def readline(self):
+            def readline(self, size=-1):
                 raise ConnectionResetError("reset by peer")
 
         with mock.patch("urllib.request.urlopen", return_value=DroppingResp(b"")):
@@ -144,7 +145,7 @@ class TestOllamaClient(unittest.TestCase):
         client = OllamaClient(_cfg())
 
         class DroppingResp(FakeResp):
-            def readline(self):
+            def readline(self, size=-1):
                 raise _hc.IncompleteRead(b"partial")
 
         with mock.patch("urllib.request.urlopen", return_value=DroppingResp(b"")):
@@ -199,11 +200,32 @@ class TestOpenAICompatibleStreaming(unittest.TestCase):
 
     def test_streaming_disconnect_maps(self):
         class Dropping(FakeResp):
-            def readline(self):
+            def readline(self, size=-1):
                 raise ConnectionResetError("reset")
         with mock.patch("urllib.request.urlopen", return_value=Dropping(b"")):
             with self.assertRaises(OllamaConnectionError):
                 self._client().chat([{"role": "user", "content": "hi"}], stream=True)
+
+
+class TestResponseLimits(unittest.TestCase):
+    def test_chat_reads_are_bounded_for_both_providers(self):
+        for client in (OllamaClient(_cfg()), TestOpenAICompatibleStreaming()._client()):
+            with mock.patch.object(client, "_max_response_chars", return_value=32):
+                for stream in (False, True):
+                    with self.subTest(provider=client.config.provider, stream=stream):
+                        response = FakeResp(b" " * 1024)
+                        with mock.patch("urllib.request.urlopen", return_value=response):
+                            with self.assertRaises(OllamaResponseTooLargeError):
+                                client.generate("hi", stream=stream)
+                        self.assertEqual(response._buf.tell(), 513)
+
+    def test_stream_limit_counts_all_wire_bytes(self):
+        client = TestOpenAICompatibleStreaming()._client()
+        response = FakeResp(b": ping\n\n" * 100)
+        with mock.patch.object(client, "_max_response_chars", return_value=32), \
+             mock.patch("urllib.request.urlopen", return_value=response):
+            with self.assertRaises(OllamaResponseTooLargeError):
+                client.generate("hi", stream=True)
 
 
 class TestProbe(unittest.TestCase):

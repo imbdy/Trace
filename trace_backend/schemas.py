@@ -203,6 +203,8 @@ class InvestigationReport:
     # {"applied": bool, "applied_files": [...], "backup_paths": [...],
     #  "warnings": [...], "dry_run": bool}. None when auto_fix was off.
     fix_applied: dict | None = None
+    # Absolute project root selected by the engine for this report.
+    project_root: str | None = None
 
     def to_dict(self) -> dict:
         d = asdict(self)

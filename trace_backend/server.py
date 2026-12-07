@@ -15,7 +15,7 @@ Endpoints (see docs/API_CONTRACT.md):
   DELETE /api/v1/investigations             clear stored history
   GET  /api/v1/models                       list models for the live provider
   POST /api/v1/models                       list models for a candidate config
-  POST /api/v1/open-file                    {path, line?} → OS open
+  POST /api/v1/open-file                    {path, investigation_id | project_dir, line?}
 
 Binds to 127.0.0.1 only. Never expose to the network.
 """
@@ -38,7 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .chat import ChatModelError, chat_reply
-from .config import TraceConfig
+from .config import TraceConfig, TraceConfigError
 from .history import HistoryJournal, default_history_dir
 from .investigation_engine import InvestigationCancelled, InvestigationEngine
 from .schemas import (
@@ -62,6 +62,7 @@ PROBE_TIMEOUT_S = 20.0
 # Finished investigations kept in memory; older ones live in the history
 # journal (when enabled) and are recallable from there.
 _MAX_FINISHED_JOBS = 100
+_MAX_REQUEST_BYTES = 1024 * 1024
 
 
 class _Job:
@@ -396,20 +397,21 @@ def open_file_in_editor(path: str, line: int | None = None,
     directory.
     """
     try:
-        p = Path(path).resolve()
-    except Exception:
-        return {"ok": False, "error": f"Invalid path: {path}", "status": 400}
-    if allowed_root is not None:
-        try:
+        target = Path(path)
+        if allowed_root is not None:
             root = Path(allowed_root).resolve()
-            p.relative_to(root)
-        except Exception:
+            target = root / target
+        p = target.resolve()
+        if allowed_root is not None and not p.is_relative_to(root):
             return {"ok": False, "error": "Path is outside the allowed project root.",
                     "status": 403}
-    if not p.exists():
-        return {"ok": False, "error": f"File not found: {path}", "status": 404}
-    if p.is_dir():
-        return {"ok": False, "error": f"Path is a directory: {path}", "status": 400}
+        if not p.exists():
+            return {"ok": False, "error": f"File not found: {path}", "status": 404}
+        if not p.is_file():
+            return {"ok": False, "error": f"Path is not a regular file: {path}",
+                    "status": 400}
+    except (OSError, RuntimeError, ValueError):
+        return {"ok": False, "error": f"Invalid path: {path}", "status": 400}
     line = int(line) if line is not None and int(line) > 0 else None
 
     # 1. Explicit user override. shlex-split (no shell), placeholders
@@ -467,6 +469,7 @@ def open_file_in_editor(path: str, line: int | None = None,
 def make_handler(store: InvestigationStore, config: TraceConfig):
     class Handler(BaseHTTPRequestHandler):
         server_version = "Trace/0.1"
+        timeout = 10
 
         def log_message(self, *args):  # quieter default logging
             pass
@@ -485,29 +488,13 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 f"localhost:{expected_port}",
                 f"[::1]:{expected_port}",
             }
-            host = (self.headers.get("Host") or "").strip().lower()
-            if host not in allowed_hosts:
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) != 1 or hosts[0].lower() not in allowed_hosts:
                 self._send_json(error_envelope(
                     "forbidden", "Request host is not allowed."), 403)
                 return False
-            origin = self.headers.get("Origin")
-            if origin is None:
-                return True
-            origin = origin.strip()
-            if not origin:
-                return True
-            try:
-                parsed_origin = urllib.parse.urlsplit(origin)
-            except ValueError:
-                self._send_json(error_envelope(
-                    "forbidden", "Cross-origin requests are not allowed."), 403)
-                return False
-            origin_host = (parsed_origin.hostname or "").lower()
-            allowed_origin_hosts = {"127.0.0.1", "localhost", "::1"}
-            port = parsed_origin.port
-            if (parsed_origin.scheme not in ("http", "https")
-                    or origin_host not in allowed_origin_hosts
-                    or port != config.bind_port):
+            origins = self.headers.get_all("Origin", [])
+            if origins and [origin.lower() for origin in origins] != [f"http://{hosts[0].lower()}"]:
                 self._send_json(error_envelope(
                     "forbidden", "Cross-origin requests are not allowed."), 403)
                 return False
@@ -522,33 +509,44 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             self.wfile.write(body)
 
         def _read_json(self) -> dict | None:
-            raw_len = self.headers.get("Content-Length")
-            if raw_len is None:
+            if "Transfer-Encoding" in self.headers:
+                self._send_json(error_envelope(
+                    "bad_request", "Transfer-Encoding is not supported"), 400)
+                return None
+            lengths = self.headers.get_all("Content-Length", [])
+            if not lengths:
                 return {}
-            try:
-                length = int(raw_len)
-            except ValueError:
+            if len(lengths) != 1 or not re.fullmatch(r"[0-9]+", lengths[0].strip()):
                 self._send_json(error_envelope("bad_request", "Invalid Content-Length"), 400)
                 return None
-            if length < 0:
-                self._send_json(error_envelope("bad_request", "Invalid Content-Length"), 400)
+            digits = lengths[0].strip().lstrip("0") or "0"
+            length = (int(digits) if len(digits) <= len(str(_MAX_REQUEST_BYTES))
+                      else _MAX_REQUEST_BYTES + 1)
+            if length > _MAX_REQUEST_BYTES:
+                self._send_json(error_envelope("payload_too_large", "Request body too large"), 413)
                 return None
             if length == 0:
                 return {}
-            if length > 1024 * 1024:
-                self._send_json(error_envelope("payload_too_large", "Request body too large"), 413)
-                return None
             try:
                 raw = self.rfile.read(length)
-            except Exception:
+            except TimeoutError:
+                self._send_json(error_envelope("request_timeout", "Request body timed out"), 408)
+                return None
+            except OSError:
                 self._send_json(error_envelope("bad_request", "Could not read request body"), 400)
                 return None
+            if len(raw) != length:
+                self._send_json(error_envelope("bad_request", "Request body was incomplete"), 400)
+                return None
             try:
-                data = json.loads(raw.decode("utf-8", "replace"))
-            except json.JSONDecodeError:
+                data = json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError):
                 self._send_json(error_envelope("bad_request", "Request body must be valid JSON"), 400)
                 return None
-            return data if isinstance(data, dict) else {}
+            if not isinstance(data, dict):
+                self._send_json(error_envelope("bad_request", "Request body must be a JSON object"), 400)
+                return None
+            return data
 
         def _history_list(self, query: str) -> dict | None:
             """GET /api/v1/investigations?limit=N&q=… — newest-first summaries.
@@ -579,6 +577,41 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 ).lower()]
             return {"investigations": entries, "count": len(entries)}
 
+        def _provider_candidate(self, data: dict, *, use_saved: bool,
+                                require_model: bool = True) -> TraceConfig | None:
+            def field(name: str, fallback: str = "") -> str:
+                value = data.get(name)
+                if value is None:
+                    return fallback
+                if not isinstance(value, str):
+                    raise ValueError(f"{name} must be a string")
+                return value
+
+            try:
+                provider = field("provider", config.provider if use_saved else "ollama").strip().lower()
+                same_provider = use_saved and provider == config.provider
+                model = field("model", config.ollama_model if same_provider else "").strip()
+                saved_base = config.api_base or ""
+                base = field("api_base", saved_base if same_provider else "").strip()
+                default_base = config.ollama_host if provider == "ollama" else ""
+                same_endpoint = (same_provider and (base or default_base).rstrip("/")
+                                 == (saved_base or default_base).rstrip("/"))
+                key = field("api_key", (config.ollama_api_key or "") if same_endpoint else "")
+                if provider not in ("ollama", "openai-compatible"):
+                    raise ValueError("Choose a supported provider.")
+                if require_model and not model:
+                    raise ValueError("Choose a model.")
+                candidate = dataclasses.replace(
+                    config, provider=provider, ollama_model=model,
+                    api_base=base or None, ollama_api_key=key or None)
+                problem = candidate.provider_url_problem()
+                if problem:
+                    raise ValueError(problem)
+            except ValueError as exc:
+                self._send_json(error_envelope("bad_request", str(exc)), 400)
+                return None
+            return candidate
+
         def _test_provider_connection(self):
             """POST /api/v1/config/test — the settings panel's probe.
 
@@ -594,28 +627,9 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             if data is None:
                 return
 
-            def field(name: str, fallback: str) -> str:
-                """An ABSENT body field falls back to the running config; an
-                explicitly empty one means empty (then validation refuses)."""
-                value = data.get(name)
-                return fallback if value is None else str(value)
-
-            provider = field("provider", config.provider).strip().lower()
-            model = field("model", config.ollama_model).strip()
-            api_base = field("api_base", config.api_base or "").strip().rstrip("/")
-            api_key = field("api_key", config.ollama_api_key or "")
-            if provider not in ("ollama", "openai-compatible") or not model:
-                return self._send_json(
-                    error_envelope("bad_request", "Choose a provider and model."), 400)
-            if provider == "openai-compatible":
-                problem = TraceConfig._validate_http_url(
-                    "api_base", api_base, require_v1_base=True)
-                if problem:
-                    return self._send_json(error_envelope("bad_request", problem), 400)
-            probe_cfg = dataclasses.replace(
-                config, provider=provider, ollama_model=model,
-                api_base=api_base or None, ollama_api_key=api_key or None,
-                ollama_host=api_base or config.ollama_host)
+            probe_cfg = self._provider_candidate(data, use_saved=True)
+            if probe_cfg is None:
+                return
             started = time.monotonic()
             try:
                 store.engine.ollama.probe(probe_cfg, timeout=PROBE_TIMEOUT_S)
@@ -642,29 +656,12 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                     return
             else:
                 params = urllib.parse.parse_qs(
-                    urllib.parse.urlparse(self.path).query)
-                data = {k: v[0] for k, v in params.items()}
+                    urllib.parse.urlparse(self.path).query, keep_blank_values=True)
+                data = {key: params[key][0] for key in ("provider", "api_base") if key in params}
 
-            def field(name: str, fallback: str) -> str:
-                value = data.get(name)
-                return fallback if value is None else str(value)
-
-            provider = field("provider", config.provider).strip().lower()
-            api_base = field("api_base", config.api_base or "").strip().rstrip("/")
-            api_key = field("api_key", config.ollama_api_key or "")
-            if provider not in ("ollama", "openai-compatible"):
-                return self._send_json(
-                    error_envelope("bad_request", "Unknown provider."), 400)
-            if provider == "openai-compatible":
-                problem = TraceConfig._validate_http_url(
-                    "api_base", api_base, require_v1_base=True)
-                if problem:
-                    return self._send_json(
-                        error_envelope("bad_request", problem), 400)
-            candidate = dataclasses.replace(
-                config, provider=provider, api_base=api_base or None,
-                ollama_api_key=api_key or None,
-                ollama_host=api_base or config.ollama_host)
+            candidate = self._provider_candidate(data, use_saved=True, require_model=False)
+            if candidate is None:
+                return
             try:
                 result = store.engine.ollama.list_models(
                     candidate, timeout=PROBE_TIMEOUT_S)
@@ -674,7 +671,7 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                     {"ok": False, "models": [], "error": message[:500]})
             models = [str(m) for m in result.get("models", []) if m]
             return self._send_json(
-                {"ok": True, "models": models, "provider": provider})
+                {"ok": True, "models": models, "provider": candidate.provider})
 
         # -- routes -------------------------------------------------------
         def do_GET(self):
@@ -748,7 +745,7 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                         # The terminal event itself ends the stream (defence
                         # in depth alongside the None terminator).
                         break
-            except (ConnectionError, BrokenPipeError):
+            except (ConnectionError, TimeoutError):
                 pass
             finally:
                 try:
@@ -769,21 +766,9 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 data = self._read_json()
                 if data is None:
                     return
-                provider = str(data.get("provider", "ollama")).strip().lower()
-                model = str(data.get("model", "")).strip()
-                api_base = str(data.get("api_base", "")).strip().rstrip("/")
-                api_key = str(data.get("api_key", ""))
-                if provider not in ("ollama", "openai-compatible") or not model:
-                    return self._send_json(error_envelope("bad_request", "Choose a provider and model."), 400)
-                if provider == "openai-compatible":
-                    problem = TraceConfig._validate_http_url(
-                        "api_base", api_base, require_v1_base=True)
-                    if problem:
-                        return self._send_json(error_envelope("bad_request", problem), 400)
-                next_cfg = dataclasses.replace(
-                    config, provider=provider, ollama_model=model,
-                    api_base=api_base or None, ollama_api_key=api_key or None,
-                    ollama_host=api_base or config.ollama_host)
+                next_cfg = self._provider_candidate(data, use_saved=False)
+                if next_cfg is None:
+                    return
                 config.__dict__.update(next_cfg.__dict__)
                 store.engine.config = config
                 store.engine.ollama.config = config
@@ -852,21 +837,26 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                     return self._send_json(error_envelope(
                         "bad_request",
                         "Missing 'investigation_id' or 'project_dir'"), 400)
-                root = ""
-                if inv_id:
-                    root = str(store.request_context(inv_id).get("project_dir") or "").strip()
-                    if not root:
-                        return self._send_json(error_envelope(
-                            "bad_request",
-                            "Project root is not available for this investigation."), 400)
-                else:
-                    root = project_dir
-                root_path = Path(root).resolve()
-                if not root_path.is_dir():
+                try:
+                    root_path = Path(project_dir).resolve() if not inv_id else None
+                    if inv_id:
+                        report = store.resolve_report(inv_id) or {}
+                        root = report.get("project_root")
+                        if root:
+                            root_path = Path(root).resolve()
+                        elif "project_root" not in report:
+                            # Older reports retained the project hint in the request.
+                            hint = store.request_context(inv_id).get("project_dir")
+                            if hint:
+                                root_path = Path(hint).resolve()
+                    valid_root = root_path is not None and root_path.is_dir()
+                except (OSError, RuntimeError, TypeError, ValueError):
+                    valid_root = False
+                if not valid_root:
                     return self._send_json(error_envelope(
-                        "bad_request", "Project root is not a directory."), 400)
+                        "bad_request", "Project root is unavailable or is not a directory."), 400)
                 result = open_file_in_editor(
-                    target, int(line) if isinstance(line, int) else None,
+                    target, line if type(line) is int else None,
                     allowed_root=root_path)
                 status = 200 if result.get("ok") else int(result.get("status", 404))
                 result = {k: v for k, v in result.items() if k != "status"}
@@ -1048,9 +1038,7 @@ def run_server(config: TraceConfig | None = None, *,
                block: bool = True) -> ThreadingHTTPServer:
     """Bind loopback-only and serve. Raises if config is not loopback."""
     config = config or TraceConfig.from_env()
-    problems = config.validate()
-    if problems:
-        raise ValueError("Invalid Trace configuration: " + "; ".join(problems))
+    config.require_valid()
     _apply_background_identity()
     engine = engine or InvestigationEngine(config)
     store = InvestigationStore(engine, config)
@@ -1068,4 +1056,7 @@ def run_server(config: TraceConfig | None = None, *,
 
 
 if __name__ == "__main__":
-    run_server()
+    try:
+        run_server()
+    except TraceConfigError as exc:
+        raise SystemExit(str(exc)) from None

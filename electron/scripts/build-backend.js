@@ -31,6 +31,7 @@ const probe = spawnSync(py.cmd, [...py.argsPrefix, "-m", "PyInstaller", "--versi
   cwd: root,
   windowsHide: true,
 });
+if (probe.error) throw probe.error;
 if (probe.status !== 0) {
   console.error("PyInstaller is required. Install it with: " + [py.cmd, ...py.argsPrefix].join(" ") + " -m pip install pyinstaller");
   process.exit(1);
@@ -40,6 +41,7 @@ run(py.cmd, [
   ...py.argsPrefix,
   "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile",
   "--name", "trace-backend",
+  "--paths", root,
   "--distpath", out,
   "--workpath", path.join(out, ".build"),
   "--specpath", path.join(out, ".build"),

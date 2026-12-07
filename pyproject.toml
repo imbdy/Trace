@@ -10,7 +10,7 @@ screenshots = ["mss", "Pillow"]
 dev = ["pytest"]
 
 [project.scripts]
-trace-backend = "trace_backend.server:run_server"
+trace-backend = "trace_backend.standalone:main"
 
 [build-system]
 requires = ["setuptools>=61"]

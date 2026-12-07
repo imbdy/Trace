@@ -8,8 +8,9 @@
 """
 
 import argparse
+import dataclasses
 
-from trace_backend.config import TraceConfig
+from trace_backend.config import TraceConfig, TraceConfigError
 from trace_backend.server import run_server
 
 
@@ -24,13 +25,13 @@ def main(argv=None) -> None:
                         help="default project folder for investigations")
     args = parser.parse_args(argv)
 
-    config = TraceConfig.from_env()
-    if args.port:
-        import dataclasses
-        config = dataclasses.replace(config, bind_port=args.port)
-    problems = config.validate()
-    if problems:
-        raise SystemExit("Invalid Trace configuration: " + "; ".join(problems))
+    try:
+        config = TraceConfig.from_env()
+        if args.port is not None:
+            config = dataclasses.replace(config, bind_port=args.port)
+        config.require_valid()
+    except TraceConfigError as exc:
+        parser.error(str(exc))
 
     if args.backend_only:
         run_server(config)

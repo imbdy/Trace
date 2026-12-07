@@ -14,11 +14,11 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            publish_cmd: npm run dist:win:publish
+            package_args: --win nsis
           - os: macos-latest
-            publish_cmd: npx electron-builder --mac dmg zip --publish always
+            package_args: --mac dmg zip
           - os: ubuntu-latest
-            publish_cmd: npx electron-builder --linux AppImage deb --publish always
+            package_args: --linux AppImage deb
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out
@@ -27,25 +27,30 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build bundled backend
-        shell: bash
-        run: |
-          python -m pip install --upgrade pip pyinstaller
-          python electron/scripts/build-backend.js
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: electron/package-lock.json
+      - name: Build bundled backend
+        shell: pwsh
+        run: |
+          $env:PYTHON = (Get-Command python -CommandType Application).Source
+          python -m pip install ".[screenshots]" pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm --prefix electron run build:backend
       - name: Install dependencies
         working-directory: electron
         run: npm ci
-      - name: Build and publish installer
+      - name: Build Electron app
+        working-directory: electron
+        run: npm run build
+      - name: Package and publish installer
         working-directory: electron
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ${{ matrix.publish_cmd }}
+        run: npx electron-builder ${{ matrix.package_args }} --publish always
 
   finalize-release-notes:
     needs: build

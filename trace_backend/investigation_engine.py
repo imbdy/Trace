@@ -1202,6 +1202,7 @@ class InvestigationEngine:
                     # the pending capture so its temp file cannot leak.
                     dispose(state.pending_shot)
             if state.report is not None:
+                state.report.project_root = str(state.root) if state.root is not None else None
                 return state.report
             # Defensive: the graph exhausted routing without a verdict.
             return InvestigationReport(
@@ -1251,8 +1252,9 @@ class InvestigationEngine:
         # 2. project root — same tree, so locations stay verifiable
         _check_cancelled(cancel_event)
         root: Path | None = None
-        if request.project_dir:
-            root = find_project_root(request.project_dir)
+        project_dir = request.project_dir or prior.get("project_root")
+        if project_dir:
+            root = find_project_root(project_dir)
         needs_more: list[str] = []
         if root is None:
             note = ("Project root could not be identified, so follow-up findings "
@@ -1338,7 +1340,8 @@ class InvestigationEngine:
                 confidence_rationale="No model verdict; the prior report stands unchanged.",
                 needs_more_info=[hint] if hint else [],
                 evidence_summary=_prior_report_text(prior) + f"\nModel error: {e}",
-                warnings=[f"Ollama error: {e}"], follow_up_of=parent)
+                warnings=[f"Ollama error: {e}"], follow_up_of=parent,
+                project_root=str(root) if root is not None else None)
 
         # 5. validate — the same grounded-truth gate as a first-pass report
         _check_cancelled(cancel_event)
@@ -1346,6 +1349,7 @@ class InvestigationEngine:
         report = self._parse_report(inv_id, raw)
         report = sanitize_report(root, report)
         report.follow_up_of = parent
+        report.project_root = str(root) if root is not None else None
         # Add grounded git "last changed" context to verified findings.
         _enrich_git_context(root, report)
         if not report.evidence_summary:

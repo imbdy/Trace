@@ -65,8 +65,8 @@ leaving Trace available from the tray.
     <td width="50%"><img src="docs/images/results-diff.png" alt="Trace verified Code and Diff results view"></td>
   </tr>
   <tr>
-    <td align="center"><sub>Answer â€” diagnosis, confidence, and what Trace knows.</sub></td>
-    <td align="center"><sub>Code &amp; Diff â€” verified locations and the proposed patch.</sub></td>
+    <td align="center"><sub>Answer — diagnosis, confidence, and what Trace knows.</sub></td>
+    <td align="center"><sub>Code &amp; Diff — verified locations and the proposed patch.</sub></td>
   </tr>
 </table>
 
@@ -148,8 +148,8 @@ backend is already running.
 The backend runs a bounded agent graph:
 
 ```text
-receive â†’ screenshot â†’ context â†’ project_root â†’ error_extract
-        â†’ read_files â†’ diagnostics â†’ model_analysis â†’ validate â†’ report
+receive → screenshot → context → project_root → error_extract
+        → read_files → diagnostics → model_analysis → validate → report
 ```
 
 The visible rail groups those stages into capture, inspect, analyze, verify,

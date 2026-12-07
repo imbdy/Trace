@@ -11,6 +11,7 @@ secrets (see project_inspector.redact_secrets).
 from __future__ import annotations
 
 import os
+import re
 import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,10 @@ DEFAULT_MAX_ITERATIONS = 64
 # .env files already loaded this process (from_env can be called more than
 # once); each candidate file is read at most once per process.
 _ENV_FILES_LOADED: set[str] = set()
+
+
+class TraceConfigError(ValueError):
+    """Invalid settings supplied to Trace."""
 
 
 def _load_env_file(path: Path) -> None:
@@ -121,30 +126,26 @@ class TraceConfig:
 
         problems: list[str] = []
 
-        def parse_int(name: str, raw: str, *, minimum: int | None = None,
-                      maximum: int | None = None) -> int | None:
+        def parse_int(name: str, raw: str, *, minimum: int,
+                      maximum: int) -> int | None:
             try:
                 value = int(raw.strip())
             except (TypeError, ValueError):
                 problems.append(f"{name} must be an integer, got {raw!r}")
                 return None
-            if minimum is not None and value < minimum:
-                problems.append(f"{name} must be >= {minimum}, got {value!r}")
-            if maximum is not None and value > maximum:
-                problems.append(f"{name} must be <= {maximum}, got {value!r}")
+            if not minimum <= value <= maximum:
+                problems.append(f"{name} must be between {minimum} and {maximum}, got {value!r}")
             return value
 
-        def parse_float(name: str, raw: str, *, minimum: float | None = None,
-                        maximum: float | None = None) -> float | None:
+        def parse_float(name: str, raw: str, *, minimum: float,
+                        maximum: float) -> float | None:
             try:
                 value = float(raw.strip())
             except (TypeError, ValueError):
                 problems.append(f"{name} must be a number, got {raw!r}")
                 return None
-            if minimum is not None and value < minimum:
-                problems.append(f"{name} must be >= {minimum}, got {value!r}")
-            if maximum is not None and value > maximum:
-                problems.append(f"{name} must be <= {maximum}, got {value!r}")
+            if not minimum <= value <= maximum:
+                problems.append(f"{name} must be between {minimum} and {maximum}, got {value!r}")
             return value
 
         connect_timeout_s = parse_float(
@@ -169,11 +170,11 @@ class TraceConfig:
             minimum=2, maximum=1000)
 
         if problems:
-            raise ValueError("Invalid Trace configuration: " + "; ".join(problems))
+            raise TraceConfigError("Invalid Trace configuration: " + "; ".join(problems))
 
         api_base = os.environ.get("TRACE_API_BASE") or None
         if api_base is not None:
-            api_base = api_base.strip().rstrip("/") or None
+            api_base = api_base.strip() or None
         feature_flags = {
             key[len("TRACE_FEATURE_"):]: value.strip().lower()
             in ("1", "true", "yes", "on")
@@ -181,7 +182,7 @@ class TraceConfig:
             if key.startswith("TRACE_FEATURE_") and len(key) > len("TRACE_FEATURE_")
         }
         return cls(
-            ollama_host=os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST).rstrip("/"),
+            ollama_host=os.environ.get("OLLAMA_HOST", DEFAULT_OLLAMA_HOST).strip(),
             ollama_model=os.environ.get("TRACE_MODEL", DEFAULT_MODEL),
             ollama_api_key=os.environ.get("OLLAMA_API_KEY"),
             provider=os.environ.get("TRACE_PROVIDER", "ollama").strip().lower(),
@@ -206,18 +207,26 @@ class TraceConfig:
 
     @staticmethod
     def _validate_http_url(name: str, value: str, *, require_v1_base: bool = False) -> str | None:
+        if re.search(r"[\s\x00-\x1f\x7f\\]", value):
+            return f"{name} must be a valid http(s) URL"
         try:
             parts = urllib.parse.urlsplit(value)
+            port = parts.port
         except ValueError:
             return f"{name} must be a valid http(s) URL"
         if parts.scheme not in ("http", "https"):
             return f"{name} must be an http(s) URL"
         if not parts.hostname:
             return f"{name} must include a hostname"
-        if parts.username or parts.password:
+        if parts.username is not None or parts.password is not None:
             return f"{name} must not include embedded credentials"
-        if parts.fragment:
-            return f"{name} must not include a fragment"
+        if port == 0 or parts.netloc.endswith(":"):
+            return f"{name} must include a valid port or omit it"
+        authority = r"(?:\[[^\]]+\]|[\w.-]+)(?::[0-9]+)?"
+        if not re.fullmatch(authority, parts.netloc):
+            return f"{name} must include a valid hostname"
+        if "?" in value or "#" in value:
+            return f"{name} must not include a query or fragment"
         path = (parts.path or "").rstrip("/")
         if require_v1_base:
             if path != "/v1":
@@ -226,6 +235,13 @@ class TraceConfig:
             # Ollama host is typically a root URL; reject unexpected path components.
             return f"{name} must not include a path component"
         return None
+
+    def provider_url_problem(self) -> str | None:
+        if self.provider == "openai-compatible":
+            if not self.api_base:
+                return "api_base is required for openai-compatible providers"
+            return self._validate_http_url("api_base", self.api_base, require_v1_base=True)
+        return self._validate_http_url("api_base", self.api_base) if self.api_base else None
 
     def validate(self) -> list[str]:
         """Return a list of problems; empty means valid."""
@@ -240,20 +256,14 @@ class TraceConfig:
                 f"bind_port must be between 1 and 65535, got {self.bind_port!r}")
         host_problem = self._validate_http_url("ollama_host", self.ollama_host)
         if host_problem:
-            problems.append(host_problem + f" (got {self.ollama_host!r})")
+            problems.append(host_problem)
         if not self.ollama_model.strip():
             problems.append("ollama_model must not be empty")
         if self.provider not in ("ollama", "openai-compatible"):
             problems.append("provider must be 'ollama' or 'openai-compatible'")
-        if self.provider == "openai-compatible":
-            api_base = (self.api_base or "").strip()
-            if not api_base:
-                problems.append("api_base is required for openai-compatible providers")
-            else:
-                base_problem = self._validate_http_url(
-                    "api_base", api_base, require_v1_base=True)
-                if base_problem:
-                    problems.append(base_problem + f" (got {api_base!r})")
+        base_problem = self.provider_url_problem()
+        if base_problem:
+            problems.append(base_problem)
         if not (0 < float(self.connect_timeout_s) <= 3600):
             problems.append(
                 f"connect_timeout_s must be > 0 and <= 3600, got {self.connect_timeout_s!r}")
@@ -266,6 +276,11 @@ class TraceConfig:
                 f"{self.max_iterations!r} (TRACE_MAX_ITERATIONS); the happy "
                 "path needs ~13 steps")
         return problems
+
+    def require_valid(self) -> None:
+        problems = self.validate()
+        if problems:
+            raise TraceConfigError("Invalid Trace configuration: " + "; ".join(problems))
 
     def redacted(self) -> dict:
         """Config safe to return over the API (no secrets)."""

@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from trace_backend.config import TraceConfig
+from trace_backend.history import HistoryJournal
 from trace_backend.investigation_engine import InvestigationEngine
 from trace_backend.ollama_client import OllamaConnectionError
 from trace_backend.schemas import InvestigationRequest
@@ -169,6 +170,15 @@ class TestServer(unittest.TestCase):
             self.assertEqual(resp.status, 403)
             self.assertEqual(data["error"]["code"], "forbidden")
             conn.close()
+            for origin, status in (("http://127.0.0.1:18779", 200),
+                                   ("http://localhost:18779", 403),
+                                   ("http://127.0.0.1:invalid", 403)):
+                conn = http.client.HTTPConnection("127.0.0.1", 18779, timeout=5)
+                conn.request("GET", "/api/v1/health", headers={"Origin": origin})
+                resp = conn.getresponse()
+                resp.read()
+                self.assertEqual(resp.status, status)
+                conn.close()
         finally:
             server.shutdown()
             server.server_close()
@@ -359,6 +369,13 @@ class TestConfigTestEndpoint(unittest.TestCase):
             detail = json.loads(cm.exception.read().decode())
             self.assertEqual(detail["error"]["code"], "bad_request")
 
+    def test_non_object_and_invalid_utf8_bodies_are_rejected(self):
+        for body in (b"[]", b'"text"', b"null", b'{"model": "\xff"}'):
+            with self.subTest(body=body), self.assertRaises(urllib.error.HTTPError) as cm:
+                self._post(body).read()
+            self.assertEqual(cm.exception.code, 400)
+        self.assertEqual(self.ollama.calls, [])
+
 
 class _ModelsOllama:
     """list_models stub: records the candidate config, replies or raises."""
@@ -403,9 +420,9 @@ class TestModelsEndpoint(unittest.TestCase):
                 f"http://127.0.0.1:{self.PORT}{path}") as r:
             return json.loads(r.read())
 
-    def _post(self, body: dict) -> dict:
+    def _post(self, body: dict, path: str = "/api/v1/models") -> dict:
         req = urllib.request.Request(
-            f"http://127.0.0.1:{self.PORT}/api/v1/models",
+            f"http://127.0.0.1:{self.PORT}{path}",
             data=json.dumps(body).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req) as r:
@@ -449,6 +466,20 @@ class TestModelsEndpoint(unittest.TestCase):
             self._get("/api/v1/models?provider=weird")
         self.assertEqual(cm.exception.code, 400)
 
+    def test_provider_switch_uses_ollama_default_and_keeps_keys_at_their_endpoint(self):
+        self._post({"provider": "openai-compatible", "model": "m",
+                    "api_base": "https://provider.example/v1", "api_key": "saved-key"},
+                   "/api/v1/config")
+        self._get("/api/v1/models")
+        self._post({"api_base": "https://other.example/v1"})
+        self._post({"provider": "ollama"})
+        live, changed, ollama = [call["config"] for call in self.ollama.calls]
+        self.assertEqual(live.ollama_api_key, "saved-key")
+        self.assertIsNone(changed.ollama_api_key)
+        self.assertIsNone(ollama.ollama_api_key)
+        self.assertIsNone(ollama.api_base)
+        self.assertEqual(ollama.ollama_host, "http://127.0.0.1:11434")
+
 
 class TestOpenFileEndpointConfinement(unittest.TestCase):
     PORT = 18781
@@ -462,7 +493,8 @@ class TestOpenFileEndpointConfinement(unittest.TestCase):
         outside = Path(self.tmp.name) / "outside.py"
         outside.write_text("y=2\n", encoding="utf-8")
         self.outside = outside
-        self.config = TraceConfig(bind_host="127.0.0.1", bind_port=self.PORT)
+        self.config = TraceConfig(bind_host="127.0.0.1", bind_port=self.PORT,
+                                  history_dir=str(Path(self.tmp.name) / "history"))
 
         class StubOllama:
             def chat(self, messages, **kw):
@@ -488,7 +520,7 @@ class TestOpenFileEndpointConfinement(unittest.TestCase):
         with mock.patch("trace_backend.server.shutil.which", return_value=None), \
              mock.patch("trace_backend.server.subprocess.Popen"), \
              mock.patch("trace_backend.server.os.startfile", create=True):
-            with self._post({"path": str(self.root / "a.py"),
+            with self._post({"path": "a.py",
                              "project_dir": str(self.root)}) as r:
                 self.assertEqual(r.status, 200)
                 payload = json.loads(r.read())
@@ -500,6 +532,15 @@ class TestOpenFileEndpointConfinement(unittest.TestCase):
         self.assertEqual(cm.exception.code, 403)
         detail = json.loads(cm.exception.read().decode())
         self.assertIn("outside", detail.get("error", "").lower())
+
+    def test_prior_report_uses_the_recorded_project_root(self):
+        history = HistoryJournal(self.config.history_dir)
+        history.record("inv-saved", {"report": {"project_root": str(self.root)}})
+        with mock.patch("trace_backend.server.shutil.which", return_value=None), \
+             mock.patch("trace_backend.server.subprocess.Popen"), \
+             mock.patch("trace_backend.server.os.startfile", create=True):
+            with self._post({"path": "a.py", "investigation_id": "inv-saved"}) as r:
+                self.assertEqual(Path(json.loads(r.read())["path"]), self.root.resolve() / "a.py")
 
     def test_requires_project_context(self):
         with self.assertRaises(urllib.error.HTTPError) as cm:

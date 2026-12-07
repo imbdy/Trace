@@ -79,10 +79,42 @@ class OllamaClient:
 
     def _ensure_response_size(self, total: int) -> None:
         if total > self._max_response_chars():
-            raise OllamaResponseTooLargeError(
-                "Provider response exceeded the maximum allowed size.",
-                hint="Try a narrower request or a model that returns a shorter answer.",
-            )
+            self._response_too_large()
+
+    @staticmethod
+    def _response_too_large() -> None:
+        raise OllamaResponseTooLargeError(
+            "Provider response exceeded the maximum allowed size.",
+            hint="Try a narrower request or a model that returns a shorter answer.",
+        )
+
+    def _response_byte_limit(self) -> int:
+        # JSON can encode a single character as a 12-byte surrogate pair.
+        # Allow room for framing while bounding bytes before decoding them.
+        return 16 * self._max_response_chars()
+
+    def _read_response(self, response) -> bytes:
+        limit = self._response_byte_limit()
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            self._response_too_large()
+        return raw
+
+    def _response_lines(self, response, cancel_event, timeout: float):
+        remaining = self._response_byte_limit()
+        deadline = time.monotonic() + timeout
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OllamaCancelledError("Provider request cancelled by user.")
+            if time.monotonic() > deadline:
+                raise OllamaTimeoutError(f"Provider streaming timed out after {timeout}s.")
+            line = response.readline(remaining + 1)
+            if not line:
+                return
+            remaining -= len(line)
+            if remaining < 0:
+                self._response_too_large()
+            yield line
 
     # -- helpers ------------------------------------------------------------
     def _headers(self) -> dict:
@@ -92,11 +124,12 @@ class OllamaClient:
         return headers
 
     def _url(self, path: str) -> str:
-        return f"{self.config.ollama_host.rstrip('/')}{path}"
+        base = self.config.api_base or self.config.ollama_host
+        return f"{base.rstrip('/')}{path}"
 
     def _friendly_connection_error(self, exc: Exception) -> OllamaConnectionError:
         return OllamaConnectionError(
-            f"Cannot reach Ollama at {self.config.ollama_host}: {exc}. "
+            f"Cannot reach the provider at {self._url('')}: {exc}. "
             f"Model {self.config.ollama_model!r} is unavailable.",
             hint=(
                 "Start Ollama (`ollama serve`), ensure the host is reachable, "
@@ -116,7 +149,7 @@ class OllamaClient:
         req = urllib.request.Request(url, headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+                data = json.loads(self._read_response(resp).decode("utf-8", "replace"))
                 return {"ok": True, "models": [m.get("name") for m in data.get("models", [])]}
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
@@ -176,9 +209,11 @@ class OllamaClient:
                                      headers=self._openai_headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.config.list_models_timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8", "replace"))
+                data = json.loads(self._read_response(resp).decode("utf-8", "replace"))
                 models = [m.get("id") for m in data.get("data", []) if isinstance(m, dict)]
                 return {"ok": True, "models": models}
+        except OllamaError:
+            raise
         except Exception as exc:
             raise self._friendly_connection_error(exc) from exc
 
@@ -195,7 +230,7 @@ class OllamaClient:
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
-                detail = exc.read().decode("utf-8", "replace")[:500]
+                detail = exc.read(500).decode("utf-8", "replace")
             except Exception:
                 pass
             if exc.code in (401, 403):
@@ -214,10 +249,8 @@ class OllamaClient:
 
         try:
             if not stream:
-                raw = resp_cm.read()
-                text = raw.decode("utf-8", "replace")
-                self._ensure_response_size(len(text))
-                data = json.loads(text)
+                raw = self._read_response(resp_cm)
+                data = json.loads(raw.decode("utf-8", "replace"))
                 choices = data.get("choices", [])
                 content = (choices[0].get("message", {}).get("content")
                            if choices else None)
@@ -252,16 +285,7 @@ class OllamaClient:
                             timeout: float) -> str:
         parts: list[str] = []
         total = 0
-        deadline = time.monotonic() + timeout
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise OllamaCancelledError("Provider request cancelled by user.")
-            if time.monotonic() > deadline:
-                raise OllamaTimeoutError(
-                    f"Provider streaming timed out after {timeout}s.")
-            line = resp.readline()
-            if not line:
-                break
+        for line in self._response_lines(resp, cancel_event, timeout):
             raw = (line.decode("utf-8", "replace")
                    if isinstance(line, bytes) else line).strip()
             if not raw or raw.startswith(":"):
@@ -277,16 +301,18 @@ class OllamaClient:
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue  # tolerate a malformed frame
+            if not isinstance(chunk, dict):
+                continue
             choices = chunk.get("choices") or []
             delta = ""
             if choices and isinstance(choices[0], dict):
                 msg = choices[0].get("delta") or choices[0].get("message") or {}
                 if isinstance(msg, dict):
                     delta = msg.get("content") or ""
-            if delta:
-                parts.append(delta)
+            if isinstance(delta, str) and delta:
                 total += len(delta)
                 self._ensure_response_size(total)
+                parts.append(delta)
                 if callable(on_token):
                     try:
                         on_token(delta)
@@ -353,13 +379,13 @@ class OllamaClient:
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
-                err_body = e.read().decode("utf-8", "replace")
+                err_body = e.read(4096).decode("utf-8", "replace")
             except Exception:
                 pass
             if e.code == 404 and "model" in err_body.lower():
                 raise OllamaModelNotFoundError(
                     f"Model {self.config.ollama_model!r} not found on "
-                    f"{self.config.ollama_host}.",
+                    f"{self._url('')}.",
                     hint=f"Run `ollama pull {self.config.ollama_model}` or set "
                          "TRACE_MODEL to an installed model.",
                 ) from e
@@ -381,9 +407,7 @@ class OllamaClient:
 
         try:
             if not stream:
-                raw = resp_cm.read()
-                self._ensure_response_size(len(raw))
-                return self._parse_nonstream(raw)
+                return self._parse_nonstream(self._read_response(resp_cm))
             return self._read_stream(resp_cm, on_token, cancel_event, timeout)
         except OllamaError:
             raise
@@ -429,17 +453,7 @@ class OllamaClient:
                      timeout: float) -> str:
         parts: list[str] = []
         total = 0
-        deadline = time.monotonic() + timeout
-        # resp is an http response; iterate lines (NDJSON).
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise OllamaCancelledError("Ollama request cancelled by user.")
-            if time.monotonic() > deadline:
-                raise OllamaTimeoutError(
-                    f"Ollama streaming timed out after {timeout}s.")
-            line = resp.readline()
-            if not line:
-                break
+        for line in self._response_lines(resp, cancel_event, timeout):
             line = line.strip()
             if not line:
                 continue
@@ -448,12 +462,14 @@ class OllamaClient:
                                    if isinstance(line, bytes) else line)
             except json.JSONDecodeError:
                 continue  # tolerate malformed chunk
+            if not isinstance(chunk, dict):
+                continue
             msg = chunk.get("message", {})
             delta = msg.get("content", "") if isinstance(msg, dict) else ""
-            if delta:
-                parts.append(delta)
+            if isinstance(delta, str) and delta:
                 total += len(delta)
                 self._ensure_response_size(total)
+                parts.append(delta)
                 if callable(on_token):
                     try:
                         on_token(delta)
