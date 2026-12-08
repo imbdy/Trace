@@ -260,11 +260,11 @@ class InvestigationStore:
         with self.lock:
             return self.jobs.get(inv_id)
 
-    def list_history(self, limit: int = 50) -> list[dict]:
+    def list_history(self, limit: int = 50, *, query: str = "") -> list[dict]:
         """Newest-first summaries of past investigations (may be empty)."""
         if self.history is None:
             return []
-        return self.history.list(limit=limit)
+        return self.history.list(limit=limit, query=query)
 
     def delete_history(self, inv_id: str) -> str:
         """Delete one stored investigation.
@@ -556,10 +556,9 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             "show older" keeps working while a search is active.
             """
             limit = 50
-            needle = ""
             params = urllib.parse.parse_qs(query)
             raw = params.get("limit", [""])[0]
-            needle = params.get("q", [""])[0].strip().lower()
+            needle = params.get("q", [""])[0].strip()
             if raw:
                 try:
                     limit = int(raw)
@@ -569,12 +568,7 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                     return None
             limit = max(1, min(5000, limit))
             depth = max(500, limit) if needle else limit
-            entries = store.list_history(depth)
-            if needle:
-                entries = [entry for entry in entries if needle in " ".join(
-                    str(entry.get(key, "")) for key in
-                    ("summary", "request_text_preview", "project_dir")
-                ).lower()]
+            entries = store.list_history(depth, query=needle)
             return {"investigations": entries, "count": len(entries)}
 
         def _provider_candidate(self, data: dict, *, use_saved: bool,

@@ -51,14 +51,16 @@ def _summary(payload: dict) -> dict:
 class HistoryJournal:
     """Append/recall store for finished investigations. Best-effort and safe."""
 
-    def __init__(self, directory: str, max_entries: int = 500):
+    def __init__(self, directory: str, max_entries: int = 500, *,
+                 create_directory: bool = True):
         self.dir = Path(directory)
         self.max_entries = max(1, int(max_entries))
         self.lock = threading.Lock()
-        try:
-            self.dir.mkdir(parents=True, exist_ok=True)
-        except OSError:
-            pass  # read-only FS etc.: every op below already tolerates absence
+        if create_directory:
+            try:
+                self.dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass  # read-only FS etc.: every op below already tolerates absence
 
     def _path(self, inv_id: str) -> Path:
         # Confine to the history dir: never let an id escape it.
@@ -89,11 +91,11 @@ class HistoryJournal:
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
-        except (OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return None
 
-    def list(self, limit: int = 50) -> list[dict]:
-        """Newest-first summaries, capped at ``limit``."""
+    def list(self, limit: int | None = 50, *, query: str = "") -> list[dict]:
+        """Search the newest ``limit`` summaries, or all of them when unset."""
         try:
             files = list(self.dir.glob("*.json"))
         except OSError:
@@ -102,12 +104,19 @@ class HistoryJournal:
         for f in files:
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 continue  # a corrupt entry never breaks the whole list
             if isinstance(data, dict):
                 summaries.append(_summary(data))
         summaries.sort(key=lambda d: d.get("created_at") or 0, reverse=True)
-        return summaries[: max(0, int(limit))]
+        if limit is not None:
+            summaries = summaries[: max(0, int(limit))]
+        needle = query.strip().lower()
+        if needle:
+            summaries = [entry for entry in summaries if needle in " ".join(
+                entry[key] for key in ("summary", "request_text_preview", "project_dir")
+            ).lower()]
+        return summaries
 
     def delete(self, inv_id: str) -> bool:
         """Remove one stored investigation. False when it was not there."""
