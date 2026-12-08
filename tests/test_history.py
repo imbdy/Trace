@@ -5,6 +5,8 @@ directly and through the HTTP surface (a brand-new server instance standing in
 for a process restart).
 """
 
+import contextlib
+import io
 import json
 import tempfile
 import threading
@@ -13,12 +15,14 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from trace_backend.config import TraceConfig
 from trace_backend.history import HistoryJournal
 from trace_backend.investigation_engine import InvestigationEngine
 from trace_backend.schemas import InvestigationRequest
 from trace_backend.server import InvestigationStore, run_server
+from trace_backend.standalone import main as backend_main
 
 FIRST_JSON = ('{"summary": "boom(None) crashes", "root_cause": "x is None", '
               '"confidence": "medium", "confidence_rationale": "traceback", '
@@ -147,6 +151,45 @@ class TestHistoryJournal(unittest.TestCase):
         self.assertEqual(gone.list(limit=10), [])
         self.assertIsNone(gone.get("inv-1"))
         gone.record("inv-1", _payload("inv-1"))  # must not raise
+
+class TestHistoryCli(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.history_dir = Path(tmp.name) / "history"
+        self.config = TraceConfig(history_dir=str(self.history_dir))
+
+    def _run(self, *args):
+        stdout = io.StringIO()
+        with patch.object(TraceConfig, "from_env", return_value=self.config):
+            with contextlib.redirect_stdout(stdout):
+                backend_main(list(args))
+        return json.loads(stdout.getvalue())
+
+    def test_search_limits_matches_and_recalls_full_legacy_entry(self):
+        journal = HistoryJournal(str(self.history_dir))
+        journal.record("inv-new", _payload("inv-new", created_at=3.0))
+        for inv_id, created_at in [("inv-middle", 2.0), ("inv-old", 1.0)]:
+            payload = _payload(inv_id, created_at=created_at)
+            payload["request"]["request_text_preview"] = "Unicode crash: café"
+            journal.record(inv_id, payload)
+        matches = self._run("history", "list", "--query", "CAFÉ", "--limit", "1")
+        self.assertEqual([entry["investigation_id"] for entry in matches], ["inv-middle"])
+        self.assertEqual(matches[0]["investigation_type"], "debug")
+        self.assertEqual(self._run("history", "show", "inv-middle"),
+                         journal.get("inv-middle"))
+
+    def test_empty_history_does_not_create_a_directory(self):
+        self.assertEqual(self._run("history", "list"), [])
+        self.assertFalse(self.history_dir.exists())
+
+    def test_missing_id_exits_without_json(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as exc:
+            self._run("history", "show", "inv-missing")
+        self.assertEqual(exc.exception.code, 1)
+        self.assertIn("inv-missing", stderr.getvalue())
+
 
 class TestHistoryRecallOverHttp(unittest.TestCase):
     """Start an investigation, then read it back from a fresh server."""
