@@ -1,4 +1,4 @@
-"""Allow ``python -m trace_backend`` to start the server."""
+"""Expose the server and offline history commands via ``python -m trace_backend``."""
 
 from .standalone import main
 
