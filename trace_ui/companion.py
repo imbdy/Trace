@@ -1,583 +1,365 @@
-"""Top-center desktop companion: borderless bar with the Trace character.
-
-Faithful to the established design: black horizontal rounded body hanging
-from the top screen edge, face integrated into the body, mouse-following
-eyes, spring motion, no three-dot indicator. Top-left controls mirror the
-reference (home / message / new). Behavior: always-on-top, never steals
-focus (WS_EX_NOACTIVATE), pinned top-center across resolution changes,
-fold/restore, input panel with send + keyboard submit + multiline.
-"""
+"""Compact Python companion. All networking belongs to TraceApp's workers."""
 
 from __future__ import annotations
 
+import ctypes
+import math
 import time
 import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog
 
 from .character import CharacterState, stage_label
 
-BG_KEY = "#ff00ff"  # transparent color key
-BODY = "#0d1119"
-BODY_EDGE = "#2c3a55"
-FACE = "#f5f5f7"
-EYE = "#0b0e14"
-MUTED = "#8f99b3"
-TEXT_FG = "#eef2fa"
-TEAL = "#9db9ff"
-GREEN = "#6fce95"
-RED = "#ff8a8a"
-AMBER = "#e0c05b"
-PANEL_BG = "#111724"
-
-BODY_W = 880
-BODY_H = 150
-FOLDED_W = 320
-FOLDED_H = 64
-PAD = 10
-PANEL_H = 176
-GAP = 8
+INK, PAPER, WHITE = "#111317", "#f8f8f6", "#ffffff"
+MUTED, RULE, BLUE = "#565c67", "#d6d7db", "#2545ed"
+LIGHT, GREEN, RED = "#bac0cb", "#8fe1be", "#ffaca5"
+MODES = {"debug": "Investigate", "explain": "Explain", "review": "Review"}
+HINTS = {"debug": "Describe a bug or paste a traceback.",
+         "explain": "Ask how a file or function works.",
+         "review": "Describe what you want reviewed."}
 
 
-def _cursor_pos() -> tuple[int, int]:
+def _reduced_motion() -> bool:
     try:
-        import ctypes
-
-        class _Pt(ctypes.Structure):
-            _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-        pt = _Pt()
-        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-            return int(pt.x), int(pt.y)
-    except Exception:
-        pass
-    return -10_000, -10_000  # off-screen: eyes rest centered
-
-
-def _screen_size(root: tk.Tk) -> tuple[int, int]:
-    try:
-        return int(root.winfo_screenwidth()), int(root.winfo_screenheight())
-    except Exception:
-        return 1920, 1080
-
-
-def _apply_noactivate(root: tk.Tk) -> None:
-    """WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW so showing/focusing never steals
-    the user's editor focus. Best-effort: failure degrades to normal focus."""
-    try:
-        import ctypes
-        hwnd = root.winfo_id()
-        if not ctypes.windll.user32.IsWindow(hwnd):
-            parent = ctypes.windll.user32.GetParent(hwnd)
-            if parent:
-                hwnd = parent
-        GWL_EXSTYLE = -20
-        WS_EX_NOACTIVATE = 0x08000000
-        WS_EX_TOOLWINDOW = 0x00000080
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        ctypes.windll.user32.SetWindowLongW(
-            hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)
-    except Exception:
-        pass
-
-
-def _rounded(canvas: tk.Canvas, x1, y1, x2, y2, r, **kw):
-    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r,
-           x2, y2, x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r,
-           x1, y1, x1 + r, y1]
-    return canvas.create_polygon(pts, smooth=True, **kw)
+        enabled = ctypes.c_int()
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            0x1042, 0, ctypes.byref(enabled), 0)  # SPI_GETCLIENTAREAANIMATION
+        return bool(ok and not enabled.value)
+    except (AttributeError, OSError):
+        return False
 
 
 class Companion:
-    """Borderless top-center character window + expandable input panel."""
+    """A folded face and a keyboard-accessible, single-request editor."""
 
-    def __init__(self, root: tk.Tk, *,
-                 on_submit=None, on_cancel=None, on_close=None):
+    def __init__(self, root: tk.Toplevel, *, on_submit=None, on_cancel=None,
+                 on_close=None, project_dir=None):
         self.root = root
-        self.on_submit = on_submit
-        self.on_cancel = on_cancel
-        self.on_close_cb = on_close
-        self.face = CharacterState()
-        self.folded = False
-        self.panel_open = False
-        self.running = False
-        self.progress = 0.0
-        self.state_color = TEAL
-        self.stage_text = "Idle — click the face or + to ask Trace"
+        self.on_submit, self.on_cancel, self.on_close_cb = on_submit, on_cancel, on_close
+        self.face = CharacterState(reduced_motion=_reduced_motion())
+        self.project = project_dir or ""
+        self.running = self.panel_open = self._destroyed = False
+        self._drag = self._position = None
         self._last_frame = time.monotonic()
-        self._last_screen = (0, 0)
-        self._screen_poll = 0.0
-        self._destroyed = False
-        self._was_folded = False
-
-        try:  # per-monitor DPI awareness; ignore failures
-            import ctypes
-            try:
-                ctypes.windll.shcore.SetProcessDpiAwareness(2)
-            except Exception:
-                ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
+        self._timer = None
+        self._scale = min(2, max(1, root.winfo_fpixels("1i") / 96),
+                          root.winfo_screenwidth() / 630)
+        self.mode = tk.StringVar(root, "debug")
+        self.shot = tk.BooleanVar(root, False)
+        self.fix = tk.BooleanVar(root, False)
+        self.ui = ("Segoe UI", -self._px(14))
+        self.strong = ("Segoe UI", -self._px(14), "bold")
+        root.title("Trace")
         root.overrideredirect(True)
         root.attributes("-topmost", True)
-        root.configure(bg=BG_KEY)
-        try:
-            root.attributes("-transparentcolor", BG_KEY)
-        except Exception:
-            pass
+        root.configure(bg=INK)
         root.protocol("WM_DELETE_WINDOW", self.close)
-        _apply_noactivate(root)
+        self._build_header()
+        self._build_editor()
+        self.set_panel(False)
+        root.bind("<Escape>", lambda _: self.set_panel(False))
+        root.bind("<Control-0>", lambda _: self._place(reset=True))
+        root.bind("<Control-o>", lambda _: self._choose_project())
+        for i, mode in enumerate(MODES, 1):
+            root.bind(f"<Control-Key-{i}>", lambda _, m=mode: self._set_mode(m))
+        self._tick()
 
-        self.W, self.H = BODY_W + 2 * PAD, BODY_H + 2 * PAD
-        self.canvas = tk.Canvas(root, width=self.W, height=self.H,
-                                bg=BG_KEY, highlightthickness=0, bd=0)
-        self.canvas.pack(fill="both", expand=True)
-        self._build_scene()
-        self._build_panel_widgets()
-        self._recenter(force=True)
+    def _px(self, size):
+        return round(self._scale * size)
 
-        self.root.after(33, self._tick)
-        self.canvas.bind("<Button-1>", self._click)
-        self.canvas.bind("<Motion>", self._hover)
+    def _button(self, parent, label, command, *, dark=False):
+        bg, fg = (INK, WHITE) if dark else (PAPER, INK)
+        hover = "#292c33" if dark else "#e8e9ec"
+        btn = tk.Button(parent, text=label, command=command, bg=bg, fg=fg,
+                        activebackground=hover, activeforeground=fg,
+                        highlightthickness=1, highlightbackground=bg,
+                        highlightcolor="#7891ff", bd=0, relief="flat",
+                        font=self.ui, cursor="hand2", padx=self._px(10),
+                        pady=self._px(6))
+        return btn
 
-    # -- scene --------------------------------------------------------------
-    def _build_scene(self):
-        c = self.canvas
-        x0, y0 = PAD, PAD
-        x1, y1 = PAD + BODY_W, PAD + BODY_H
-        self._body = _rounded(c, x0, y0, x1, y1, 34, fill=BODY,
-                              outline=BODY_EDGE, width=2)
-        # halo: layered dark outlines suggesting the reference glow
-        self._halos = [
-            c.create_oval(0, 0, 1, 1, outline="#1c1c22", width=6),
-            c.create_oval(0, 0, 1, 1, outline="#26314a", width=3),
-        ]
-        self._blob = _rounded(c, 0, 0, 1, 1, 40, fill=FACE, outline="")
-        self._arm = c.create_line(0, 0, 1, 1, fill=FACE, width=22,
-                                  capstyle="round")
-        self._dot = c.create_oval(0, 0, 1, 1, fill=FACE, outline="")
-        self._eye_l = c.create_oval(0, 0, 1, 1, fill=EYE, outline="")
-        self._eye_r = c.create_oval(0, 0, 1, 1, fill=EYE, outline="")
-        # progress line (thin bar, NOT a three-dot indicator)
-        self._pbg = c.create_line(0, 0, 1, 1, fill="#26314a", width=3)
-        self._pfg = c.create_line(0, 0, 1, 1, fill=TEAL, width=3)
-        self._stage = c.create_text(0, 0, text="", fill=MUTED,
-                                    font=("Segoe UI", 10), anchor="sw")
-        # top-left controls: home / message / new (drawn shapes, no fonts)
-        self._btns: dict[str, dict] = {}
-        bx, by, bs, bgap = PAD + 22, PAD + 16, 40, 12
-        self._make_button("home", bx, by, bs)
-        self._make_button("chat", bx + bs + bgap, by, bs)
-        self._make_button("new", bx + 2 * (bs + bgap), by, bs)
-        # fold + close, top-right
-        self._make_button("fold", PAD + BODY_W - 22 - 2 * (bs + bgap), by, bs)
-        self._make_button("close", PAD + BODY_W - 22 - bs, by, bs)
+    def _build_header(self):
+        header = tk.Frame(self.root, bg=INK, height=self._px(74))
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        self.canvas = tk.Canvas(header, bg=INK, width=self._px(68),
+                                bd=0, highlightthickness=0, cursor="hand2")
+        self.canvas.pack(side="left", padx=(self._px(5), 0), fill="y")
+        self._head = self.canvas.create_polygon(0, 0, 0, 0, 0, 0, smooth=True,
+                                               fill="#f2f0e9", outline="")
+        self._eyes = [self.canvas.create_oval(0, 0, 0, 0, fill=INK, outline="")
+                      for _ in range(2)]
+        self._mouth = self.canvas.create_line(0, 0, 0, 0, smooth=True, fill=INK,
+                                              width=self._px(2), capstyle="round")
+        self._button(header, "Quit", self.close, dark=True).pack(side="right", padx=5)
+        self.toggle = self._button(header, "Open", self._toggle, dark=True)
+        self.toggle.pack(side="right")
+        self.wave = tk.Canvas(header, width=self._px(124), height=self._px(58),
+                              bg=INK, highlightthickness=0)
+        for n in range(10):
+            points = []
+            for x in range(0, 121, 4):
+                y = 29 + 16 * math.sin((x + n * 5) / 21 - 1.7) + (n - 5) * 1.8
+                points.extend((self._px(x), self._px(y)))
+            self.wave.create_line(*points, fill="#4665ff", smooth=True)
+        title = tk.Frame(header, bg=INK)
+        title.pack(side="left", fill="x", expand=True)
+        brand = tk.Label(title, text="Trace", bg=INK, fg=WHITE, anchor="w",
+                         font=("Segoe UI", -self._px(19), "bold"))
+        brand.pack(fill="x")
+        self.status = tk.Label(title, text="Ready", bg=INK, fg=LIGHT,
+                               anchor="w", font=self.ui, width=1)
+        self.status.pack(fill="x")
+        for node in (self.canvas, title, brand, self.status, header, self.wave):
+            node.bind("<ButtonPress-1>", self._press)
+            node.bind("<B1-Motion>", self._move)
+            node.bind("<ButtonRelease-1>", self._release)
+        self.track = tk.Frame(self.root, height=self._px(3), bg="#252831")
+        self.track.pack(fill="x")
+        self.fill = tk.Frame(self.track, bg="#526fff")
 
-    def _make_button(self, name: str, x: int, y: int, s: int):
-        c = self.canvas
-        bg = _rounded(c, x, y, x + s, y + s, 13, fill="#1a2233", outline="")
-        glyphs = []
-        cx, cy = x + s / 2, y + s / 2
-        if name == "home":  # house: square + roof
-            glyphs.append(c.create_polygon(cx - 8, cy + 1, cx - 8, cy + 8,
-                                           cx + 8, cy + 8, cx + 8, cy + 1,
-                                           fill=MUTED))
-            glyphs.append(c.create_polygon(cx - 11, cy + 2, cx, cy - 8,
-                                           cx + 11, cy + 2, fill=MUTED))
-        elif name == "chat":  # speech bubble: oval + tail
-            glyphs.append(c.create_oval(cx - 9, cy - 7, cx + 9, cy + 6,
-                                        fill=MUTED, outline=""))
-            glyphs.append(c.create_polygon(cx - 5, cy + 5, cx - 8, cy + 11,
-                                           cx, cy + 5, fill=MUTED))
-        elif name == "new":  # plus
-            glyphs.append(c.create_line(cx - 8, cy, cx + 8, cy, fill=MUTED,
-                                        width=3, capstyle="round"))
-            glyphs.append(c.create_line(cx, cy - 8, cx, cy + 8, fill=MUTED,
-                                        width=3, capstyle="round"))
-        elif name == "fold":  # chevron up
-            glyphs.append(c.create_line(cx - 7, cy + 3, cx, cy - 4, fill=MUTED,
-                                        width=3, capstyle="round"))
-            glyphs.append(c.create_line(cx, cy - 4, cx + 7, cy + 3, fill=MUTED,
-                                        width=3, capstyle="round"))
-        elif name == "close":  # x
-            glyphs.append(c.create_line(cx - 6, cy - 6, cx + 6, cy + 6,
-                                        fill=MUTED, width=3, capstyle="round"))
-            glyphs.append(c.create_line(cx - 6, cy + 6, cx + 6, cy - 6,
-                                        fill=MUTED, width=3, capstyle="round"))
-        for g in glyphs:
-            c.addtag_withtag(f"btn-{name}", g)
-        c.addtag_withtag(f"btn-{name}", bg)
-        c.addtag_withtag("btn", bg)
-        for g in glyphs:
-            c.addtag_withtag("btn", g)
-        self._btns[name] = {"bg": bg, "glyphs": glyphs, "box": (x, y, x + s, y + s)}
-
-    def _build_panel_widgets(self):
-        r = self.root
-        self.panel_frame = tk.Frame(r, bg=PANEL_BG, bd=0,
-                                    highlightthickness=1,
-                                    highlightbackground=BODY_EDGE)
-        self.input_text = tk.Text(self.panel_frame, height=4, wrap="word",
-                                  bg=PANEL_BG, fg=TEXT_FG,
-                                  insertbackground=TEXT_FG,
-                                  relief="flat", bd=6,
-                                  font=("Segoe UI", 11),
-                                  highlightthickness=0)
-        self.input_text.pack(side="left", fill="both", expand=True,
-                             padx=(10, 4), pady=8)
-        side = tk.Frame(self.panel_frame, bg=PANEL_BG)
-        side.pack(side="right", fill="y", padx=(4, 10), pady=8)
-        self.send_btn = tk.Button(side, text="Send", command=self._send,
-                                  bg=TEAL, fg="#0b0e14", relief="flat",
-                                  font=("Segoe UI", 10, "bold"),
-                                  activebackground=TEAL, width=9)
-        self.send_btn.pack(fill="x", pady=(0, 6))
-        self.cancel_btn = tk.Button(side, text="Cancel", command=self._cancel,
-                                    bg="#1b2334", fg=TEXT_FG, relief="flat",
-                                    font=("Segoe UI", 10), activebackground="#27314a",
-                                    width=9, state="disabled")
-        self.cancel_btn.pack(fill="x")
-        self.auto_fix_var = tk.BooleanVar(value=False)
-        self.auto_fix_check = tk.Checkbutton(
-            side, text="Fix files\ndirectly", variable=self.auto_fix_var,
-            bg=PANEL_BG, fg=MUTED, selectcolor=PANEL_BG,
-            activebackground=PANEL_BG, font=("Segoe UI", 8),
-            justify="left")
-        self.auto_fix_check.pack(fill="x", pady=(6, 0))
-        self.investigation_type_var = tk.StringVar(value="debug")
-        mode_row = tk.Frame(side, bg=PANEL_BG)
-        mode_row.pack(fill="x", pady=(8, 0))
-        tk.Label(mode_row, text="Mode:", bg=PANEL_BG, fg=MUTED,
-                 font=("Segoe UI", 8)).pack(side="left")
-        for value, label in (("debug", "Debug"), ("explain", "Explain"),
-                             ("review", "Review")):
-            rb = tk.Radiobutton(mode_row, text=label, value=value,
-                                variable=self.investigation_type_var,
-                                bg=PANEL_BG, fg=TEXT_FG, selectcolor=PANEL_BG,
-                                activebackground=PANEL_BG, font=("Segoe UI", 8),
-                                indicatoron=False, width=7)
-            rb.pack(side="left", padx=(4, 0))
-        self.hint = tk.Label(self.panel_frame,
-                             text="Enter to send · Shift+Enter newline · Esc folds panel",
-                             bg=PANEL_BG, fg=MUTED, font=("Segoe UI", 9))
+    def _build_editor(self):
+        pad = self._px(16)
+        self.editor = tk.Frame(self.root, bg=PAPER, padx=pad, pady=self._px(12))
+        bar = tk.Frame(self.editor, bg=PAPER)
+        bar.pack(fill="x")
+        self.buttons = {}
+        for mode in MODES:
+            btn = self._button(bar, mode.capitalize(), lambda m=mode: self._set_mode(m))
+            btn.pack(side="left", padx=(0, 3))
+            self.buttons[mode] = btn
+        self.project_btn = self._button(bar, "", self._choose_project)
+        self.project_btn.pack(side="right")
+        self._project_name()
+        self.hint = tk.Label(self.editor, text="", bg=PAPER, fg=MUTED, anchor="w",
+                             wraplength=self._px(568), justify="left", font=self.ui)
+        self.hint.pack(fill="x", pady=(self._px(10), self._px(7)))
+        self.input_text = tk.Text(self.editor, width=1, height=4, wrap="word",
+                                  font=("Segoe UI", -self._px(16)), bg=WHITE,
+                                  fg=INK, insertbackground=INK, undo=True, bd=0,
+                                  padx=pad, pady=self._px(10), highlightthickness=1,
+                                  highlightcolor=BLUE, highlightbackground=RULE)
+        self.input_text.pack(fill="both", expand=True)
         self.input_text.bind("<Return>", self._on_return)
-        self.input_text.bind("<Escape>", lambda e: self.set_panel(False))
+        self.input_text.bind("<KeyPress>", self._typing, add="+")
+        self.input_text.bind("<Tab>", lambda e: self._tab(e, False))
+        self.input_text.bind("<Shift-Tab>", lambda e: self._tab(e, True))
+        footer = tk.Frame(self.editor, bg=PAPER)
+        footer.pack(fill="x", pady=(self._px(10), 0))
 
-    # -- geometry -----------------------------------------------------------
-    def _recenter(self, force: bool = False):
-        sw, sh = _screen_size(self.root)
-        if not force and (sw, sh) == self._last_screen:
+        def option(label, var):
+            widget = tk.Checkbutton(footer, text=label, variable=var,
+                                    bg=PAPER, fg=INK, selectcolor=WHITE,
+                                    activebackground=PAPER, activeforeground=BLUE,
+                                    font=self.ui, cursor="hand2", bd=0, highlightthickness=1,
+                                    highlightbackground=PAPER, highlightcolor=BLUE)
+            widget.pack(side="left", padx=(0, self._px(12)))
+            return widget
+
+        self.capture = option("Include screenshot", self.shot)
+        self.auto = option("Fix it for me", self.fix)
+        self.action = self._button(footer, "", self._submit_or_cancel)
+        self.action.configure(bg=BLUE, fg=WHITE, activebackground="#1a34bb",
+                              activeforeground=WHITE, font=self.strong, padx=pad)
+        self.action.pack(side="right")
+        self._set_mode("debug")
+
+    @staticmethod
+    def _tab(event, back):
+        (event.widget.tk_focusPrev() if back else event.widget.tk_focusNext()).focus_set()
+        return "break"
+
+    def _set_mode(self, value):
+        if self.running:
             return
-        self._last_screen = (sw, sh)
-        x = max(0, (sw - self.W) // 2)
-        self.root.geometry(f"{self.W}x{self.H}+{x}+0")
+        self.mode.set(value)
+        for name, btn in self.buttons.items():
+            btn.configure(bg="#e1e6ff" if name == value else PAPER,
+                          fg="#1935bb" if name == value else INK)
+        if value != "debug":
+            self.fix.set(False)
+        self.auto.configure(state="normal" if value == "debug" else "disabled")
+        self.action.configure(text=MODES[value])
+        self._hint(HINTS[value])
 
-    def _resize(self, w: int, h: int):
-        if (w, h) == (self.W, self.H):
+    def _hint(self, text, error=False):
+        self.hint.configure(text=str(text)[:260], fg="#a1251a" if error else MUTED)
+        if self.panel_open:
+            self._place()
+
+    def _project_name(self):
+        name = Path(self.project).name or self.project
+        self.project_btn.configure(text=(name if len(name) < 26 else "…" + name[-24:])
+                                   if name else "Choose project")
+
+    def _choose_project(self):
+        if self.running:
             return
-        self.W, self.H = w, h
-        self.canvas.configure(width=w, height=h)
-        self._recenter(force=True)
-        self._layout_panel()
+        path = filedialog.askdirectory(parent=self.root, mustexist=True,
+                                       initialdir=self.project or None, title="Choose project")
+        if path:
+            self.project = path
+            self._project_name()
+            self._hint(path)
+        self.input_text.focus_set()
 
-    def _layout_panel(self):
-        if self.panel_open and not self.folded:
-            y = PAD + BODY_H + GAP
-            self.panel_frame.place(x=PAD, y=y,
-                                   width=BODY_W, height=PANEL_H)
-            self.hint.place(in_=self.panel_frame, relx=0.0, rely=1.0,
-                            x=10, y=-22, anchor="sw")
+    def _place(self, reset=False):
+        self.root.update_idletasks()
+        width = self._px(614 if self.panel_open else 398)
+        height = self.root.winfo_reqheight()
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        if reset:
+            self._position = None
+        cx, y = self._position or (sw // 2, self._px(8))
+        x = max(0, min(sw - width, cx - width // 2))
+        y = max(0, min(sh - height, y))
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
+
+    def set_panel(self, opened):
+        self.panel_open = bool(opened)
+        self.toggle.configure(text="Fold" if opened else "Open")
+        if opened:
+            self.wave.pack(side="right", after=self.toggle, padx=5)
+            self.editor.pack(fill="both", expand=True, padx=1, pady=(0, 1))
         else:
-            self.panel_frame.place_forget()
+            self.wave.pack_forget()
+            self.editor.pack_forget()
+        self._place()
+        if opened:
+            (self.action if self.running else self.input_text).focus_set()
 
-    # -- public state API (used by the app controller) ----------------------
-    def set_panel(self, open_: bool):
-        self.panel_open = bool(open_)
-        if self.folded and open_:
-            self.set_folded(False)
-        if open_:
-            self._resize(BODY_W + 2 * PAD, BODY_H + GAP + PANEL_H + 2 * PAD)
-        else:
-            self._resize(BODY_W + 2 * PAD, BODY_H + 2 * PAD)
-        if open_:
-            try:
-                self.input_text.focus_set()
-            except Exception:
-                pass
+    def _toggle(self):
+        self.face.blink.reset(0.0)
+        self.set_panel(not self.panel_open)
 
-    def set_folded(self, folded: bool):
-        self.folded = bool(folded)
-        if folded:
-            self.panel_frame.place_forget()
-            self._resize(FOLDED_W + 2 * PAD, FOLDED_H + 2 * PAD)
-        else:
-            self._resize(BODY_W + 2 * PAD,
-                         (BODY_H + GAP + PANEL_H if self.panel_open else BODY_H)
-                         + 2 * PAD)
+    def _press(self, event):
+        self._drag = (event.x_root, event.y_root,
+                      self.root.winfo_x() + self.root.winfo_width() // 2,
+                      self.root.winfo_y())
+        self._moved = False
 
-    def toggle_fold(self):
-        self.set_folded(not self.folded)
+    def _move(self, event):
+        if self._drag:
+            x, y, cx, top = self._drag
+            dx, dy = event.x_root - x, event.y_root - y
+            if self._moved or abs(dx) + abs(dy) >= 5:
+                self._moved = True
+                self._position = (cx + dx, top + dy)
+                self._place()
 
-    def hide(self):
-        try:
-            self.root.withdraw()
-        except Exception:
-            pass
+    def _release(self, _):
+        if self._drag and not self._moved:
+            self._toggle()
+        self._drag = None
 
-    def show(self):
-        try:
-            self.root.deiconify()
-            self._recenter(force=True)
-        except Exception:
-            pass
+    def _typing(self, event):
+        if event.char and not self.running:
+            if self.face.mood != "idle":
+                self.face.set_mood("idle")
+                self.status.configure(text="Ready", fg=LIGHT)
+                self._hint(HINTS[self.mode.get()])
+                self.fill.place_forget()
+            self.face.typing()
 
-    def set_running(self, running: bool):
-        self.running = running
-        try:
-            self.cancel_btn.configure(state="normal" if running else "disabled")
-            self.send_btn.configure(state="disabled" if running else "normal")
-        except Exception:
-            pass
-        if running:
-            self.face.set_mood("working")
-        elif self.face.mood == "working":
-            self.face.set_mood("idle")
+    def _on_return(self, event):
+        if event.state & 1:
+            return None  # Shift+Enter inserts a newline
+        if not self.running:
+            self._submit_or_cancel()
+        return "break"
 
-    def set_stage(self, stage: str, message: str = "", progress: float = 0.0):
-        """Display a REAL backend event. Never called with simulated data."""
-        label, detail = stage_label(stage)
-        self.progress = max(0.0, min(1.0, float(progress)))
-        self.stage_text = f"{label} — {message}" if message else detail
-        if stage in ("done",):
-            self.face.set_mood("done")
-            self.state_color = GREEN
-        elif stage in ("error",):
-            self.face.set_mood("error")
-            self.state_color = RED
-        elif stage in ("cancelled",):
-            self.face.set_mood("idle")
-            self.state_color = TEAL
-        else:
-            self.face.set_mood("working")
-            self.state_color = TEAL
-
-    def set_idle(self, note: str = ""):
-        self.progress = 0.0
-        self.face.set_mood("idle")
-        self.state_color = TEAL
-        self.stage_text = note or "Idle — click the face or + to ask Trace"
-
-    def set_error(self, message: str):
-        self.face.set_mood("error")
-        self.state_color = RED
-        self.stage_text = message[:160]
-
-    # -- events -------------------------------------------------------------
-    @property
-    def auto_fix(self) -> bool:
-        try:
-            return bool(self.auto_fix_var.get())
-        except Exception:
-            return False
-
-    def _send(self):
-        if self.on_submit is None or self.running:
+    def _submit_or_cancel(self):
+        if self.running:
+            if self.on_cancel:
+                self.action.configure(state="disabled", text="Stopping…")
+                self.status.configure(text="Stopping…")
+                self.on_cancel()
             return
         text = self.input_text.get("1.0", "end").strip()
         if not text:
-            self.stage_text = "Type a debugging question first"
+            self._hint("Enter a question first.", error=True)
+            self.input_text.focus_set()
             return
-        self.input_text.delete("1.0", "end")
+        if self.on_submit:
+            self.on_submit(text, self.fix.get(), self.mode.get(),
+                           include_screenshot=self.shot.get(), project_dir=self.project)
+            self.fix.set(False)
+            self.shot.set(False)
+
+    def set_running(self, running):
+        self.running = running
+        state = "disabled" if running else "normal"
+        for control in (*self.buttons.values(), self.project_btn, self.capture, self.input_text):
+            control.configure(state=state)
+        self.auto.configure(state=state if self.mode.get() == "debug" else "disabled")
+        self.action.configure(state="normal", text="Stop" if running else MODES[self.mode.get()])
+        self.face.set_mood("working" if running else "idle")
+
+    def cancel_failed(self, reason):
+        self.action.configure(state="normal", text="Stop")
+        self.status.configure(text="Still working", fg=LIGHT)
+        self._hint(reason, error=True)
+
+    def set_stage(self, stage, message="", progress=0.0):
+        label, detail = stage_label(stage)
+        self.status.configure(text=label, fg=GREEN if stage == "done" else LIGHT)
         try:
-            self.on_submit(text, self.auto_fix,
-                           self.investigation_type_var.get())
-        except TypeError:
-            try:
-                self.on_submit(text, self.auto_fix)
-            except TypeError:
-                self.on_submit(text)
-
-    def _cancel(self):
-        if self.on_cancel is not None and self.running:
-            self.on_cancel()
-
-    def _on_return(self, event):
-        if event.state & 0x1:  # Shift held -> newline
-            return None
-        self._send()
-        return "break"
-
-    def _click(self, event):
-        if self.folded:
-            self.set_folded(False)
-            return
-        clicked = self.canvas.find_withtag("current")
-        if not clicked:
-            return
-        tags = self.canvas.gettags(clicked[0])
-        for name in ("home", "chat", "new", "fold", "close"):
-            if f"btn-{name}" in tags:
-                self._press(name)
-                return
-        # face click toggles the input panel (main interaction)
-        self.set_panel(not self.panel_open)
-
-    def _press(self, name: str):
-        if name == "home":
+            fraction = max(0.0, min(1.0, float(progress or 0)))
+        except (TypeError, ValueError):
+            fraction = 0.0
+        self.fill.place(x=0, y=0, relheight=1, relwidth=fraction)
+        if stage == "done":
+            self.face.set_mood("done")
+            self.input_text.delete("1.0", "end")
+            self.input_text.edit_reset()
             self.set_panel(False)
-            self.set_folded(False)
-            self.set_idle()
-        elif name == "chat":
-            self.set_panel(not self.panel_open)
-        elif name == "new":
-            try:
-                self.input_text.delete("1.0", "end")
-            except Exception:
-                pass
-            self.set_panel(True)
-        elif name == "fold":
-            self.toggle_fold()
-        elif name == "close":
-            self.close()
+        self._hint(message or detail)
 
-    def _hover(self, event):
-        try:
-            hovered = self.canvas.find_withtag("current")
-            tags = self.canvas.gettags(hovered[0]) if hovered else ()
-            for name, b in self._btns.items():
-                active = f"btn-{name}" in tags
-                self.canvas.itemconfigure(b["bg"],
-                                          fill="#26314a" if active else "#1a2233")
-            self.canvas.configure(cursor="hand2" if any(
-                t.startswith("btn-") for t in tags) else "")
-        except Exception:
-            pass
+    def set_error(self, message):
+        self.face.set_mood("error")
+        self.status.configure(text="Needs attention", fg=RED)
+        self.fill.place_forget()
+        self._hint(message, error=True)
 
     def close(self):
         if self._destroyed:
             return
         self._destroyed = True
-        cb = self.on_close_cb
-        try:
-            self.root.destroy()
-        except Exception:
-            pass
-        if cb is not None:
-            try:
-                cb()
-            except Exception:
-                pass
+        if self._timer:
+            self.root.after_cancel(self._timer)
+        self.root.destroy()
+        if self.on_close_cb:
+            self.on_close_cb()
 
-    # -- frame loop ---------------------------------------------------------
     def _tick(self):
-        if self._destroyed:
-            return
-        try:
-            now = time.monotonic()
-            dt = now - self._last_frame
-            self._last_frame = now
-            self._screen_poll += dt
-            if self._screen_poll > 2.0:  # resolution / monitor changes
-                self._screen_poll = 0.0
-                self._recenter()
-            cx, cy = _cursor_pos()
-            if self.folded:
-                self._draw_folded()
-            else:
-                # face center in screen coords (window is at top, x known)
-                try:
-                    wx = self.root.winfo_x() + PAD + BODY_W / 2
-                    wy = self.root.winfo_y() + PAD + BODY_H / 2
-                except Exception:
-                    wx, wy = 960, 75
-                st = self.face.update(dt, (cx, cy), (wx, wy))
-                self._draw_full(st)
-        except Exception:
-            pass
-        finally:
-            if not self._destroyed:
-                try:
-                    self.root.after(33, self._tick)
-                except Exception:
-                    pass
-
-    def _draw_full(self, st: dict):
+        now = time.monotonic()
         c = self.canvas
-        if self._was_folded:
-            # restore static items hidden while folded
-            self._was_folded = False
-            c.coords(self._body, PAD, PAD, PAD + BODY_W, PAD + BODY_H)
-            for b in self._btns.values():
-                x, y, x2, y2 = b["box"]
-                c.coords(b["bg"], x, y, x2, y2)
-                c.itemconfigure(b["bg"], state="normal")
-                for g in b["glyphs"]:
-                    c.itemconfigure(g, state="normal")
-        cx = PAD + BODY_W / 2
-        cy = PAD + BODY_H / 2 + st["bob"]
-        lx, ly = st["look"]
-        droop = st["droop"]
-        # halo
-        for i, h in enumerate(self._halos):
-            pad = 26 - i * 10
-            c.coords(h, cx - 105 - pad, cy - 80 - pad,
-                     cx + 105 + pad, cy + 80 + pad)
-        # blob + arm + dot
-        c.coords(self._blob, cx - 88, cy - 60, cx + 88, cy + 60)
-        import math
-        ang = math.radians(st["arm_angle"])
-        ax, ay = cx + 84, cy + 16
-        c.coords(self._arm, ax, ay, ax + 46 * math.cos(ang),
-                 ay + 46 * math.sin(ang))
-        c.coords(self._dot, cx - 128, cy + 2, cx - 108, cy + 22)
-        # eyes
-        op = max(0.08, st["openness"])
-        rx, ry = 9, 12 * op
-        for i, item in enumerate((self._eye_l, self._eye_r)):
-            ex = cx + (-30 if i == 0 else 30) + lx
-            ey = cy - 6 + ly + droop
-            c.coords(item, ex - rx, ey - ry, ex + rx, ey + ry)
-        # progress + stage text
-        y = PAD + BODY_H - 16
-        c.coords(self._pbg, PAD + 20, y, PAD + BODY_W - 20, y)
-        w = (BODY_W - 40) * self.progress
-        if w > 1 and (self.running or self.progress > 0):
-            c.coords(self._pfg, PAD + 20, y, PAD + 20 + w, y)
-            c.itemconfigure(self._pfg, fill=self.state_color)
+        origin = (c.winfo_rootx() + self._px(34), c.winfo_rooty() + self._px(37))
+        frame = self.face.update(now - self._last_frame, c.winfo_pointerxy(), origin)
+        self._last_frame = now
+        self._draw(frame)
+        self._timer = self.root.after(200 if self.face.reduced_motion else 16, self._tick)
+
+    def _draw(self, frame):
+        c, s = self.canvas, self._scale
+        x, y = 34 * s, (37 + frame["bob"]) * s
+        dx, dy = frame["look"]
+        # Keep the curved silhouette when moving it. Replacing the vertices
+        # with just a bounding box collapses a Tk polygon to a line.
+        outline = [(-20, 0), (-20, -21), (0, -21), (20, -21), (20, 0),
+                   (20, 21), (0, 21), (-20, 21), (-20, 0)]
+        c.coords(self._head, *(v for a, b in outline for v in (x + a*s, y + b*s)))
+        x += dx * s * .48
+        y += (dy * .44 + frame["droop"] * .46 - 1) * s
+        for eye, offset in zip(self._eyes, (-7.6, 7.6)):
+            cx = x + offset * s
+            h = max(.8, 4.1 * frame["openness"]) * s
+            c.coords(eye, cx - 2.4*s, y - h, cx + 2.4*s, y + h)
+        mood = frame["mood"]
+        if mood in ("done", "error"):
+            bend = 14 if mood == "done" else 4
+            c.coords(self._mouth, x-5*s, y+9*s, x, y+bend*s, x+5*s, y+9*s)
+            c.itemconfigure(self._mouth, state="normal")
         else:
-            c.coords(self._pfg, -10, -10, -9, -9)
-        c.coords(self._stage, PAD + 22, PAD + BODY_H - 24)
-        c.itemconfigure(self._stage, text=self.stage_text[:110])
-
-    def _draw_folded(self):
-        c = self.canvas
-        if not self._was_folded:
-            self._was_folded = True
-            for b in self._btns.values():
-                c.itemconfigure(b["bg"], state="hidden")
-                for g in b["glyphs"]:
-                    c.itemconfigure(g, state="hidden")
-        # compact pill: reuse body item + mini face (blob + eyes only)
-        c.coords(self._body, PAD, PAD, PAD + FOLDED_W, PAD + FOLDED_H)
-        cx = PAD + FOLDED_W / 2
-        cy = PAD + FOLDED_H / 2
-        try:
-            wx = self.root.winfo_x() + cx
-            wy = self.root.winfo_y() + cy
-        except Exception:
-            wx, wy = 960, 32
-        st = self.face.update(0.033, _cursor_pos(), (wx, wy))
-        lx, ly = st["look"]
-        c.coords(self._blob, cx - 44, cy - 20, cx + 44, cy + 20)
-        op = max(0.08, st["openness"])
-        for i, item in enumerate((self._eye_l, self._eye_r)):
-            ex = cx + (-16 if i == 0 else 16) + lx * 0.6
-            ey = cy + ly * 0.6
-            c.coords(item, ex - 6, ey - 8 * op, ex + 6, ey + 8 * op)
-        for h in self._halos:
-            c.coords(h, -10, -10, -9, -9)
-        c.coords(self._arm, -10, -10, -9, -9)
-        c.coords(self._dot, -10, -10, -9, -9)
-        c.coords(self._pbg, -10, -10, -9, -9)
-        c.coords(self._pfg, -10, -10, -9, -9)
-        c.coords(self._stage, -100, -100)
-        # buttons already hidden (see top of _draw_folded)
+            c.itemconfigure(self._mouth, state="hidden")

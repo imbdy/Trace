@@ -20,16 +20,16 @@ from dataclasses import dataclass, field
 # Backend stage -> (short label, detail). Every backend stage is covered;
 # the UI only ever displays labels for events actually received.
 STAGE_LABELS: dict[str, tuple[str, str]] = {
-    "receive": ("Sending request", "Sending your debugging request"),
+    "receive": ("Sending request", "Sending your request"),
     "screenshot": ("Capturing context", "Capturing screenshot and window context"),
     "context": ("Capturing context", "Collecting local context"),
     "project_root": ("Inspecting the project", "Identifying the project root"),
-    "error_extract": ("Analyzing the error", "Extracting error and stack trace"),
+    "error_extract": ("Reading the error", "Extracting the stack trace"),
     "read_files": ("Inspecting the project", "Reading relevant source files"),
     "diagnostics": ("Inspecting the project", "Collecting compiler and linter diagnostics"),
-    "model_analysis": ("Analyzing the error", "Thinking through the evidence"),
+    "model_analysis": ("Analyzing", "Reviewing the evidence"),
     "validate": ("Verifying file references", "Verifying paths and line numbers"),
-    "report": ("Preparing the explanation", "Preparing the explanation"),
+    "report": ("Writing report", "Preparing your report"),
 }
 
 TERMINAL_LABELS: dict[str, tuple[str, str]] = {
@@ -129,7 +129,9 @@ class Blink:
 class CharacterState:
     """Mood + motion state. Moods: idle | working | done | error."""
 
-    def __init__(self):
+    def __init__(self, reduced_motion: bool = False):
+        self.reduced_motion = reduced_motion
+        self.attention = 0.0
         self.mood = "idle"
         self.look = EyeLook()
         self.blink = Blink()
@@ -138,17 +140,24 @@ class CharacterState:
         self.bounce_v = 0.0
         self._bouncing = False
 
+    def typing(self):
+        """Glance at the editor briefly, then return to following the mouse."""
+        self.attention = 0.65
+
     def set_mood(self, mood: str):
         if mood not in ("idle", "working", "done", "error"):
             raise ValueError(f"unknown mood {mood!r}")
         if mood == "done" and self.mood != "done":
-            self.bounce_v = -170.0  # happy hop impulse
+            self.bounce_v = -72.0  # small nod that stays inside the face area
             self._bouncing = True
+        if mood != "done":
+            self._bouncing = False
+            self.bounce_y = 0.0
         self.mood = mood
 
     def bob(self) -> float:
         """Idle vertical offset for the whole face group."""
-        amp = 3.0 if self.mood == "idle" else 5.0 if self.mood == "working" else 2.0
+        amp = 1.6 if self.mood == "working" else 1.0
         freq = 1.6 if self.mood == "idle" else 3.2
         return math.sin(self.time * freq) * amp
 
@@ -168,7 +177,13 @@ class CharacterState:
     def update(self, dt: float, cursor: tuple[float, float],
                face_center: tuple[float, float]) -> dict:
         dt = min(max(dt, 0.0), 0.05)
+        if self.reduced_motion:
+            return {"look": (0, 0), "openness": 1, "bob": 0,
+                    "arm_angle": -35, "droop": self.eye_droop(), "mood": self.mood}
         self.time += dt
+        self.attention = max(0.0, self.attention - dt)
+        if self.attention > 0 and self.mood == "idle":
+            cursor = (face_center[0] + 150, face_center[1] + 250)
         lx, ly = self.look.update(cursor, face_center, dt)
         openness = self.blink.update(dt)
         if self._bouncing:

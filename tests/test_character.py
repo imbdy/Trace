@@ -72,6 +72,25 @@ class TestCharacterState(unittest.TestCase):
             ys.append(out["bob"])
         self.assertLess(min(ys), 0)  # hopped upward
 
+    def test_typing_looks_down_and_releases(self):
+        c = CharacterState()
+        c.typing()
+        for _ in range(15):
+            frame = c.update(1 / 60, (0, 0), (0, 0))
+        self.assertGreater(frame["look"][1], 3)
+        for _ in range(90):
+            frame = c.update(1 / 60, (0, 0), (0, 0))
+        self.assertAlmostEqual(frame["look"][1], 0, places=1)
+
+    def test_reduced_motion_keeps_expressions_without_movement(self):
+        c = CharacterState(reduced_motion=True)
+        for mood in ("idle", "working", "done", "error"):
+            c.set_mood(mood)
+            frame = c.update(0.016, (0, 0), (0, 0))
+            self.assertEqual(frame, c.update(0.04, (500, 20), (0, 0)))
+            self.assertEqual(frame["mood"], mood)
+            self.assertEqual(frame["bob"], 0)
+
     def test_arm_poses(self):
         c = CharacterState()
         c.set_mood("idle")

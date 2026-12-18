@@ -212,6 +212,50 @@ class TestInvestigationTypePlumbing(unittest.TestCase):
         app._run_investigation("x")
         self.assertEqual(seen["investigation_type"], "debug")
 
+    def test_screenshot_opt_in_and_debug_only_writes(self):
+        from trace_ui.app import TraceApp
+        api = mock.MagicMock()
+        api.start_investigation.return_value = "inv-1"
+        api.get_status.return_value = {"status": "done", "report": {}}
+        app = TraceApp(api=api, project_dir="example")
+        app._run_investigation("explain", True, "explain")
+        first = api.start_investigation.call_args.args[0]
+        self.assertFalse(first["auto_fix"])
+        self.assertFalse(first["include_screenshot"])
+        self.assertFalse(first["include_clipboard"])
+        self.assertEqual(first["project_dir"], "example")
+        app._run_investigation("debug", True, "debug", include_screenshot=True)
+        second = api.start_investigation.call_args.args[0]
+        self.assertTrue(second["auto_fix"])
+        self.assertTrue(second["include_screenshot"])
+
+    def test_cancel_during_start_waits_for_confirmed_outcome(self):
+        from trace_ui.app import TraceApp
+        api = mock.MagicMock()
+        app = TraceApp(api=api)
+
+        def start(_):
+            app.cancel()
+            return "inv-1"
+
+        api.start_investigation.side_effect = start
+        api.get_status.return_value = {"status": "done", "report": {}}
+        app._run_investigation("debug")
+        api.cancel_investigation.assert_called_once_with("inv-1")
+        self.assertEqual(app._ui_queue.get_nowait(), ("finished", api.get_status.return_value))
+        self.assertTrue(app._ui_queue.empty())
+        self.assertIsNone(app._inv_id)
+
+    def test_lost_stream_recovers_the_actual_status(self):
+        from trace_ui.app import TraceApp
+        api = mock.MagicMock()
+        api.start_investigation.return_value = "inv-2"
+        api.stream_events.side_effect = ApiError("backend_unreachable", "disconnected")
+        api.get_status.side_effect = [{"status": "running"}, {"status": "cancelled"}]
+        app = TraceApp(api=api)
+        app._run_investigation("review")
+        self.assertEqual(app._ui_queue.get_nowait(), ("finished", {"status": "cancelled"}))
+
     def test_protocol_contract_has_investigation_type(self):
         import pathlib
         proto = pathlib.Path(__file__).resolve().parent.parent / "electron" / \
