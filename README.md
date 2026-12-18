@@ -1,192 +1,105 @@
-﻿<div align="center">
-
-<img src="assets/icons/trace-256.png" width="96" alt="Trace logo">
-
 # Trace
 
-### Debugging with receipts.
+[![Windows tests](https://github.com/imbdy/Trace/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/imbdy/Trace/actions/workflows/test.yml)
+[Download a release](https://github.com/imbdy/Trace/releases) · [Run from source](#run-from-source) · [API reference](docs/API_CONTRACT.md)
 
-Describe the bug. Trace gathers bounded evidence, checks every cited file and
-line against disk, and separates verified findings from hypotheses.
-
-[![Release](https://img.shields.io/github/v/release/imbdy/Trace?style=for-the-badge&color=8faeff)](https://github.com/imbdy/Trace/releases)
-[![Platform](https://img.shields.io/badge/platform-Windows-20232a?style=for-the-badge&logo=windows)](https://github.com/imbdy/Trace/releases)
-[![Tests](https://img.shields.io/badge/tests-246%20passing-6fce95?style=for-the-badge)](https://github.com/imbdy/Trace/actions)
-
-**Current release: 0.5.0** · **Review mode, severities, model discovery**
-
-</div>
+Trace is a desktop debugging companion. Give it a project and a question. It checks the locations cited by your model against the files on disk, shows you the relevant lines and lets you review a proposed change before writing it.
 
 <p align="center">
-  <img src="docs/images/results-tour.gif" width="900" alt="Trace results walkthrough">
+  <img src="docs/images/results-tour.gif" width="632" alt="Trace opens from the compact bar, investigates an expired cart and reports two verified locations">
 </p>
 
-<p align="center"><sub>A short visual tour of Trace's Answer and Code &amp; Diff results views.</sub></p>
+## Your first investigation
 
-## What Trace does
+1. Open the gear menu and choose **Ollama** or an **OpenAI-compatible API**. Enter the base URL if required and add your key if the service needs one. Choose **Load models** or type the model identifier. **Test connection** makes a short request. **Save connection** stores the configuration separately.
+2. Click the face to open the workspace. Select **Choose project** and point Trace at the folder you want it to inspect.
+3. Choose a mode, describe the issue and press **Enter**. Add a line with **Shift+Enter**. Screen capture is off by default. Turn it on only for a request that needs visual context.
+4. Follow the live investigation stages or fold the panel while Trace works. The report opens when the investigation finishes. Use **Cancel** to request a stop and wait for the backend to confirm it.
 
-Trace combines a floating Electron interface with a local Python backend that
-can:
+| Mode | Example request | What to expect |
+| --- | --- | --- |
+| Debug | Why does checkout fail when a cart expires? | A diagnosis, supporting locations and a proposed change where possible |
+| Explain | How does this route refresh a session? | A walkthrough of the code path |
+| Review | Check the upload handler for edge cases. | Findings with severity and supporting evidence |
 
-- capture a screenshot when requested by an investigation;
-- inspect a selected project with bounded, redacted reads;
-- extract traceback and error locations;
-- run safe, allowlisted diagnostics;
-- ask a configured language model for analysis;
-- verify every cited path and line against current files;
-- separate verified findings, hypotheses, evidence, and warnings;
-- propose a unified diff and optionally apply it after verification and backup.
+Use the **quick question** field for an explanation or a follow-up on the last investigation. For a conversation without project inspection or diagnostics, open **Chat** instead.
 
-A model suggestion is not treated as a confirmed finding until the backend can
-verify it.
+## Reading a report
 
-## Interface
+**Answer** shows the conclusion, confidence and links to the cited lines. A verified location means the path and line range were checked against the source. The diagnosis still needs your judgment.
 
-1. Open the Trace panel and enter a bug report, traceback, or question.
-2. Choose **Debug** for an evidence-backed diagnosis, **Explain** for a plain
-   explanation without a proposed fix, or **Review** to audit code quality and
-   risk with per-finding severities.
-3. Optionally enable **Fix it for me**. Trace writes only after its verification
-   gate passes and a `.trace-bak` backup is created.
-4. Watch the five-stage activity rail: capture, inspect, analyze, verify, report.
-5. Open the results window for **Answer**, **Code & Diff**, and **Evidence**.
+![Example answer for an expired shopping cart with two source locations and a suggested guard](docs/images/results-answer.png)
 
-The compact chat icon opens a normal conversation in the Trace window. Chat does
-not read project files, run diagnostics, or claim that anything was verified.
-The gear icon opens **Model connection**. The tray menu can show Trace, open
-results, check for updates, and quit. **Tuck away** hides the panel while
-leaving Trace available from the tray.
+**Code & Diff** shows the proposed patch and source excerpts. **Preview** checks whether the patch still fits the current files without writing. **Apply fix** rechecks the affected files and keeps `.trace-bak` backups. An unverified patch is available for review only. Run your project's tests after any edit.
 
-## See it in action
+**Evidence** shows the basis for the model's confidence, warnings, missing information and report details when available.
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/results-answer.png" alt="Trace Answer results view"></td>
-    <td width="50%"><img src="docs/images/results-diff.png" alt="Trace verified Code and Diff results view"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>Answer — diagnosis, confidence, and what Trace knows.</sub></td>
-    <td align="center"><sub>Code &amp; Diff — verified locations and the proposed patch.</sub></td>
+    <td width="50%"><a href="docs/images/results-diff.png"><img src="docs/images/results-diff.png" alt="A two-line change in the dark Code and Diff view"></a></td>
+    <td width="50%"><a href="docs/images/results-evidence.png"><img src="docs/images/results-evidence.png" alt="Evidence and confidence for the checkout example"></a></td>
   </tr>
 </table>
 
-> Video demos can be attached to the GitHub release page so the README stays
-> lightweight and the release always shows the matching build.
+The walkthrough and screenshots use sample data. The desktop app follows the system theme and reduced motion preference. Use the sun or moon in the report to change the theme.
 
-## Model connections
+- Ask a follow-up at the bottom of a report to start a linked investigation with fresh file checks.
+- Search history to reopen a saved investigation. Removing a report leaves project files and backups intact.
+- **Save report** exports a Markdown file. Check the contents before sharing code, paths or logs.
+- Drag the face or header to move the companion. **Hide to tray** keeps it available. Choose **Quit** from the tray to exit.
 
-Trace supports Ollama and OpenAI-compatible APIs, including OpenAI, OpenRouter,
-Groq, Together, local gateways, and compatible custom services.
+### Desktop shortcuts
 
-Open the gear icon and enter:
+| Where | Keys | Action |
+| --- | --- | --- |
+| Companion | `Ctrl+H` | Open results and history |
+| Companion | `Ctrl+,` | Open model connection |
+| Companion | `Ctrl+0` | Return the companion to its default position |
+| Companion | `Esc` | Go back or fold the panel |
+| Report | `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Open Answer, Code & Diff or Evidence |
+| Report | `Ctrl+K`, `Ctrl+B` | Search history or toggle the sidebar |
+| Report | `Ctrl+N` | Start a new investigation |
+| Report | `Ctrl+S` | Save the report as Markdown |
 
-| Field | Meaning |
-|---|---|
-| Provider | Ollama or OpenAI-compatible API |
-| Model | Exact model identifier accepted by the provider |
-| API base | Provider base URL, such as `https://api.openai.com/v1` |
-| API key | Provider bearer token, when required |
+## Installation
 
-The API key travels through the Electron main process to the loopback backend;
-the renderer does not receive it. On supported systems, Trace persists the
-provider profile using Electron encrypted storage. The key field is cleared
-after saving and only a redacted status is shown.
+Windows installers on [GitHub Releases](https://github.com/imbdy/Trace/releases) include a Python backend. These instructions and screenshots describe the current `main` branch. An older installer may have a different interface.
 
-Saving stores the connection without making a test request. **Load models**
-asks the provider which models it offers and fills the picker; **Test
-connection** then probes the provider. The panel distinguishes **Saved (not
-tested)** from **Connected (tested)**; unverified settings fail on the first
-chat or investigation.
-
-## Install the Windows release
-
-Download the latest installer from the
-[GitHub Releases page](https://github.com/imbdy/Trace/releases). The packaged
-installer includes the Python backend, so Python is not required for normal use.
-
-After installation, start Trace, open the gear icon, configure a provider, and
-submit an investigation.
-
-For local Ollama, install [Ollama](https://ollama.com), start it, and pull a
-model:
-
-```powershell
-ollama serve
-ollama pull gemma4:31b-cloud
-```
-
-`gemma4:31b-cloud` is an Ollama cloud model. It is not local-only; submitted
-context may be processed by Ollama's cloud service. Configure a local model if
-the project cannot leave the machine.
+Trace needs access to a model. For local inference, start [Ollama](https://ollama.com), choose an installed local model and test the connection. The default identifier, `gemma4:31b-cloud`, uses a cloud service even when you connect through a local Ollama server.
 
 ## Run from source
 
-Requirements: Windows for the Electron experience, Node.js 20+, and Python
-3.10+.
+Use Python 3.10 or newer and Node.js 22. From PowerShell on Windows, run the following commands.
 
 ```powershell
 git clone https://github.com/imbdy/Trace.git
-cd Trace\electron
-npm install
-npm start -- --project-dir C:\path\to\your\project
+cd Trace
+python -m venv .venv
+$env:TRACE_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $env:TRACE_PYTHON -m pip install -e ".[screenshots,dev]"
+cd electron
+npm ci
+npm run build
+npm start
 ```
 
-The Electron app supervises the Python backend. To run the backend directly:
+Electron starts and supervises the Python backend. To open a particular project, use `npm start -- --project-dir "C:\path\to\project"`. Rebuild after editing TypeScript or renderer assets.
 
-```powershell
-cd C:\path\to\Trace
-pip install -e ".[screenshots]"
-python main.py --backend-only
-```
+For the lightweight Tk companion, run `.\.venv\Scripts\python.exe main.py` from the repository root. It supports project selection, Debug, Explain, Review and a separate report window. The full chat, model settings, history sidebar and Markdown export are in Electron.
 
-The backend binds to `http://127.0.0.1:3777` by default. The fallback Python UI
-can be started with `python main.py`, or with `python -m trace_ui` when a
-backend is already running.
+To serve only the API, run `.\.venv\Scripts\python.exe main.py --backend-only`. The default base URL is `http://127.0.0.1:3777/api/v1`.
 
-## Investigation pipeline
+## Data and file changes
 
-The backend runs a bounded agent graph:
-
-```text
-receive → screenshot → context → project_root → error_extract
-        → read_files → diagnostics → model_analysis → validate → report
-```
-
-The visible rail groups those stages into capture, inspect, analyze, verify,
-and report. Collection branches are bounded and isolated so a slow or missing
-diagnostic does not silently become model evidence. Explain mode skips traceback
-error extraction and does not propose a code fix.
-
-Reports can include a summary and root cause, verified findings with file/line/
-excerpt/evidence/confidence, alternative hypotheses, missing information, a
-proposed diff, warnings, collected evidence, the graph path, and provenance.
-
-Follow-up questions from a completed result create a linked investigation and
-re-check the cited files.
-
-## Safety and privacy
-
-- The backend accepts loopback connections only; non-loopback bind addresses
-  are rejected.
-- The renderer cannot access Node.js, Electron, the filesystem, or model APIs
-  directly; it uses a narrow preload bridge.
-- Project scanning is bounded and excludes common generated, dependency, cache,
-  and virtual-environment directories.
-- Common API-key, bearer-token, GitHub-token, and Slack-token patterns are
-  redacted from model context.
-- Screenshots are held in memory and a temporary file during a run; the
-  temporary file is removed afterward.
-- Auto-fix is failure-closed: no verified diff or no backup means no write.
-  Writes are restricted to the project root and use atomic replacement.
-- Project scripts are not executed. Test output is opt-in and limited to the
-  allowlisted runner detected by Trace.
-- Provider privacy and billing follow the selected provider. Cloud models may
-  process submitted code, screenshots, and logs.
+- The backend listens on loopback. The selected model provider may receive your prompt, source excerpts, diagnostics and an optional screenshot. Review your provider's data handling and pricing before sending private material.
+- Project inspection uses bounded reads and skips common dependency and build directories. Trace redacts common token patterns. Review sensitive inputs yourself, especially screenshots.
+- The Electron companion resets the screenshot and **Fix it for me** switches after starting a request. Automatic edits are available in Debug. Leave the switch off to review the patch first or set `TRACE_ALLOW_FILE_EDITS=0` to disable writes.
+- Local history can contain source excerpts and paths. Set `TRACE_HISTORY=0` to disable the journal. Backups remain on disk until removed. The `POST /api/v1/cleanup-backups` endpoint previews removal by default.
+- Trace prefers `TRACE_EDITOR` or a recognized editor for opening files at a line. The operating system's default handler may open just the file.
 
 ## Configuration
 
-Desktop users should use Model connection. Environment variables remain useful
-for backend-only, CI, and source workflows:
+The gear menu configures the desktop provider. For source runs, the backend and CI, these environment variables are available.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -195,12 +108,12 @@ for backend-only, CI, and source workflows:
 | `OLLAMA_HOST` | `http://127.0.0.1:11434` | Ollama endpoint |
 | `OLLAMA_API_KEY` | unset | Ollama bearer token |
 | `TRACE_API_BASE` | unset | OpenAI-compatible API base URL |
-| `TRACE_BIND_HOST` | `127.0.0.1` | Backend bind address; loopback only |
+| `TRACE_BIND_HOST` | `127.0.0.1` | Loopback bind address |
 | `TRACE_BIND_PORT` | `3777` | Backend port |
 | `TRACE_CONNECT_TIMEOUT_S` | `5` | Connection timeout |
 | `TRACE_READ_TIMEOUT_S` | `120` | Model response timeout |
 | `TRACE_ALLOW_FILE_EDITS` | `1` | Set `0` to disable writes |
-| `TRACE_ALLOW_TESTS` | `0` | Set `1` to allow the safe test runner |
+| `TRACE_ALLOW_TESTS` | `0` | Set `1` to allow the supported test runner |
 | `TRACE_HISTORY` | `1` | Set `0` to disable the investigation journal |
 | `TRACE_HISTORY_MAX` | `500` | Maximum journal entries |
 | `TRACE_HISTORY_DIR` | platform default | Report journal location |
@@ -211,74 +124,28 @@ for backend-only, CI, and source workflows:
 Useful Electron flags are `--project-dir DIR`, `--backend-port N`,
 `--user-data-dir DIR`, and `--smoke`.
 
-## Known limitations
+## Development checks
 
-- *(none currently; the openai-compatible analysis path now streams when the
-  provider supports SSE deltas, with the same throttled stage ticks as Ollama.)*
-- Provider settings are saved without a test generation request.
-- Results history shows the newest 50 entries by default; **Show older**
-  widens the view (and the search depth) up to the journal cap
-  (`TRACE_HISTORY_MAX`). Deleting one entry or clearing the history only
-  removes Trace's saved verdict — project files are untouched.
-- `Open at line N` prefers `TRACE_EDITOR` or a known editor found on PATH
-  (VS Code, Cursor, Sublime Text, Zed, Notepad++) and otherwise falls back to
-  the OS default handler, where line jumping depends on editor integration.
-- `.trace-bak` backups are kept by default and never deleted automatically; use
-  `POST /api/v1/cleanup-backups` with `{"project_dir": "...", "dry_run": false}`
-  to remove them explicitly (dry-run by default lists them without deleting).
-- Packaged builds target Windows, macOS, and Linux (CI release matrix); platform-specific QA and auto-update paths may vary.
-
-## Backend API
-
-The Electron app talks to the loopback API under `/api/v1`:
-
-```text
-GET  /health
-GET  /config
-POST /config
-POST /investigations
-GET  /investigations
-GET  /investigations/{id}
-GET  /investigations/{id}/events
-POST /investigations/{id}/cancel
-POST /investigations/{id}/follow-up
-POST /investigations/{id}/apply-fix
-POST /open-file
-POST /chat
-```
-
-See [docs/API_CONTRACT.md](docs/API_CONTRACT.md) for request and response
-shapes.
-
-## Development
+From the repository root after the setup above, run the same checks used by the Windows workflow.
 
 ```powershell
-# Python tests
-python -m pytest -q
-
-# Electron build and tests
+$env:TRACE_PYTHON = (Resolve-Path .\.venv\Scripts\python.exe).Path
+& $env:TRACE_PYTHON -m pytest -q
 cd electron
-npm run build
 npm test
+npm run build
+npm run test:desktop
+```
 
-# Package a Windows installer
+The desktop smoke test launches Electron with a temporary profile and sample project. It exercises the preload bridge, Python backend, streamed progress, source verification, companion state and report window. A local fixture supplies model responses, so the test needs no provider account or API key.
+
+To build a Windows installer, run these commands in `electron` with the same virtual environment.
+
+```powershell
+$env:PYTHON = $env:TRACE_PYTHON
+& $env:PYTHON -m pip install pyinstaller
+npm run build:backend
 npm run dist:win
 ```
 
-Repository layout:
-
-```text
-trace_backend/          loopback API, model client, agent graph, validation
-trace_ui/               dependency-light Python fallback UI
-electron/src/main/      window, tray, backend supervisor, IPC
-electron/src/renderer/  Trace panel and results workspace
-tests/                  Python contracts and integration tests
-electron/test/          Electron utility tests
-docs/                   API and architecture references
-```
-
-Layering and frontend-boundary tests protect the separation between the
-renderer, Electron main process, backend, evidence collection, and model client.
-
-See [RELEASE_NOTES.md](RELEASE_NOTES.md) for the current release summary and
-[CHANGELOG.md](CHANGELOG.md) for version history.
+For implementation details, see the [architecture](docs/ARCHITECTURE.md), [API contract](docs/API_CONTRACT.md), [release notes](RELEASE_NOTES.md) and [changelog](CHANGELOG.md).
