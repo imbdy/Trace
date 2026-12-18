@@ -1,112 +1,137 @@
 <!doctype html>
-<!-- Trace command bar: a premium glass debugging console hanging off the top
-     edge. Face row on top (always visible), investigation workspace unfolding
-     below on demand. -->
-<html>
+<html lang="en">
 <head>
-<meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:* ws://127.0.0.1:*; font-src 'self'">
-<title>Trace</title>
-<link rel="icon" type="image/png" sizes="32x32" href="trace-32.png">
-<link rel="icon" type="image/png" sizes="16x16" href="trace-16.png">
-<link rel="stylesheet" href="style.css">
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:* ws://127.0.0.1:*; font-src 'self'">
+  <title>Trace</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="trace-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="trace-16.png">
+  <link rel="stylesheet" href="../studio.css">
+  <link rel="stylesheet" href="style.css">
+  <script src="../studio.js"></script>
 </head>
 <body>
-<div id="stage">
   <div id="sill">
-    <div id="leaf" aria-hidden="false" aria-label="Trace">
-      <div id="face-row">
-        <div id="hearth-wrap" title="Trace — click to open" role="button" tabindex="0"
-          aria-expanded="false" aria-controls="leaf-body" aria-label="Trace — open workspace">
-          <canvas id="hearth" width="288" height="288"></canvas>
-          <div id="badge" hidden></div>
-        </div>
+    <main id="leaf" aria-label="Trace" data-view="compact">
+      <header id="face-row">
+        <button id="hearth-wrap" type="button" aria-expanded="false" aria-controls="workspace" aria-label="Open Trace" title="Open Trace">
+          <canvas id="hearth" width="144" height="144" aria-hidden="true"></canvas>
+        </button>
         <div id="face-side">
           <div id="leaf-head">
-            <span id="leaf-glow"></span>
-            <span id="leaf-title">Trace</span>
+            <span class="wordmark" id="leaf-title">Trace</span>
+            <span aria-hidden="true" id="leaf-glow"></span>
+            <span id="leaf-status"></span>
           </div>
-          <div id="leaf-sub" aria-live="polite">ready to debug</div>
+          <div id="leaf-sub" aria-live="polite"></div>
           <div id="talk-row">
-            <input id="talk-text" type="text" spellcheck="false" autocomplete="off"
-              placeholder="Talk to him — press Enter" aria-label="Talk to Trace">
+            <input id="talk-text" maxlength="8000" spellcheck="false" autocomplete="off" placeholder="Quick question…" aria-label="Ask a quick question">
+            <button id="talk-send" type="button" title="Ask a quick question (Enter)" aria-label="Ask question" data-icon="enter"></button>
           </div>
         </div>
-        <div id="face-btns">
-          <button id="leaf-chat" class="icon-btn" type="button" title="chat with Trace"
-            aria-pressed="false" aria-controls="chat" aria-label="Chat with Trace">⌁</button>
-          <button id="leaf-settings" class="icon-btn" type="button" title="model connection"
-            aria-pressed="false" aria-controls="provider-settings" aria-label="Model connection">⚙</button>
-          <button id="leaf-fold" type="button" title="fold the panel (esc)">fold</button>
-        </div>
-      </div>
-      <div id="leaf-body" aria-hidden="true">
-        <div id="ask">
-          <textarea id="ask-text" rows="2" spellcheck="false"
-            placeholder="Describe the bug or paste the error…"></textarea>
-          <button id="ask-send" type="button">Investigate</button>
-        </div>
-        <label id="ask-fix-row" title="Fix the bug in place instead of only explaining it">
-          <input id="ask-fix" type="checkbox">
-          <span>Fix it for me (write the verified patch, keep a backup)</span>
-        </label>
-        <div id="ask-mode" role="radiogroup" aria-label="Investigation mode">
-          <label class="mode-btn"><input type="radio" name="investigation_type" value="debug" checked> Debug</label>
-          <label class="mode-btn"><input type="radio" name="investigation_type" value="explain"> Explain</label>
-          <label class="mode-btn"><input type="radio" name="investigation_type" value="review"> Review</label>
-        </div>
-        <div id="live" hidden>
-          <div id="live-title-row"><span id="live-title">Investigation</span><span id="live-phase" aria-live="polite">—</span></div>
-          <div id="stitch">
-            <span class="st" data-s="capture">capture</span><i>→</i>
-            <span class="st" data-s="inspect">inspect</span><i>→</i>
-            <span class="st" data-s="analyze">analyze</span><i>→</i>
-            <span class="st" data-s="verify">verify</span><i>→</i>
-            <span class="st" data-s="report">report</span>
+        <div class="wave" data-signal></div>
+        <nav id="face-btns" aria-label="Trace controls">
+          <button id="ctl-results" class="icon-btn" type="button" data-icon="history" title="Results and history (Ctrl+H)" aria-label="Results and history"></button>
+          <button id="leaf-chat" class="icon-btn" type="button" data-icon="chat" aria-pressed="false" aria-controls="chat" title="Chat with Trace" aria-label="Chat with Trace"></button>
+          <button id="leaf-settings" class="icon-btn" type="button" data-icon="settings" aria-pressed="false" aria-controls="provider-settings" title="Model connection (Ctrl+,)" aria-label="Model connection"></button>
+          <button id="leaf-fold" class="icon-btn" type="button" data-icon="down" aria-controls="workspace" aria-expanded="false" title="Open workspace" aria-label="Open workspace"></button>
+        </nav>
+      </header>
+
+      <div id="workspace" hidden>
+        <section id="leaf-body" aria-label="Investigation">
+          <div id="compose">
+            <div class="toolbar">
+              <div id="ask-mode" role="radiogroup" aria-label="Investigation mode">
+                <label data-icon="debug"><input type="radio" name="investigation_type" value="debug" checked>Debug</label>
+                <label data-icon="explain"><input type="radio" name="investigation_type" value="explain">Explain</label>
+                <label data-icon="review"><input type="radio" name="investigation_type" value="review">Review</label>
+              </div>
+              <button id="ctl-hide" type="button" class="plain" data-icon="hide" title="Reopen Trace from the system tray">Hide to tray</button>
+            </div>
+            <div id="ask">
+              <textarea id="ask-text" aria-describedby="ask-help" rows="3" maxlength="8000" spellcheck="false" aria-label="Investigation request" placeholder="Describe a bug or paste a traceback…"></textarea>
+              <div class="ask-tools">
+                <label id="ask-fix-row" title="Allow Trace to apply a verified patch and keep a .trace-bak backup">
+                  <input id="ask-fix" type="checkbox"><span class="switch"></span>Fix it for me
+                </label>
+                <span id="mode-hint"></span>
+                <button id="ask-send" class="primary" type="button" title="Enter to send, Shift+Enter for a new line"><span>Investigate</span><span data-icon="enter"></span></button>
+              </div>
+            </div>
+            <div class="context-row">
+              <button id="project" type="button" class="plain" data-icon="folder"><span>Choose project</span></button>
+              <button id="clear-project" type="button" class="icon-btn" data-icon="x" aria-label="Reset project folder" title="Use default project" hidden></button>
+              <button id="screenshot" type="button" class="plain" aria-pressed="false" title="Include a screen capture with this request" data-icon="camera">Screenshot off</button>
+            </div>
+            <div class="input-note" id="ask-help" role="status"></div>
           </div>
-          <div id="live-log"></div>
-          <div id="verdict" hidden>
-            <div id="verdict-line" aria-live="polite"></div>
-            <button id="verdict-open" type="button">Open results</button>
+          <div id="live" hidden>
+            <div class="toolbar">
+              <h2 id="live-title">Investigation</h2>
+              <span id="live-phase" aria-live="polite"></span>
+              <button id="ctl-cancel" class="secondary" data-icon="stop" type="button" disabled>Cancel</button>
+            </div>
+            <div id="stitch" aria-label="Investigation stages">
+              <span class="st" data-s="capture">Capture</span>
+              <span class="st" data-s="inspect">Inspect</span>
+              <span class="st" data-s="analyze">Analyze</span>
+              <span class="st" data-s="verify">Verify</span>
+              <span class="st" data-s="report">Report</span>
+            </div>
+            <div id="live-log" role="log" aria-label="Recent activity"></div>
+            <div id="verdict" hidden>
+              <div id="verdict-line" aria-live="polite"></div>
+              <div class="verdict-actions">
+                <button id="new-run" type="button" class="secondary" data-icon="plus">New investigation</button>
+                <button id="verdict-open" type="button" class="primary" data-icon="out">Open results</button>
+              </div>
+            </div>
           </div>
-        </div>
-        <div id="controls">
-          <button id="ctl-cancel" type="button" disabled>Cancel</button>
-          <button id="ctl-results" type="button">Results</button>
-          <button id="ctl-hide" type="button" title="hide Trace entirely — the tray brings him back">Tuck away</button>
-        </div>
+        </section>
+
+        <section id="chat" hidden aria-labelledby="chat-title">
+          <div class="toolbar">
+            <button class="icon-btn back" type="button" data-icon="back" aria-label="Back to workspace"></button>
+            <h2 id="chat-title">Chat</h2>
+            <span class="aside">Conversation only · No file access</span>
+          </div>
+          <div id="chat-scroll">
+            <div id="chat-log" role="log" aria-label="Chat with Trace"></div>
+            <p id="chat-pending" class="muted" role="status" hidden>Thinking…</p>
+          </div>
+          <div id="chat-composer">
+            <textarea id="chat-input" rows="1" maxlength="8000" autocomplete="off" placeholder="Message Trace…" aria-label="Chat message"></textarea>
+            <button id="chat-send" class="primary" type="button" data-icon="up" aria-label="Send message" title="Send (Enter)"></button>
+          </div>
+        </section>
+
+        <section id="provider-settings" hidden aria-labelledby="provider-title">
+          <div class="toolbar">
+            <button class="icon-btn back" type="button" data-icon="back" aria-label="Back to workspace"></button>
+            <h2 id="provider-title">Model connection</h2>
+            <span id="provider-status" class="aside" role="status"></span>
+          </div>
+          <div class="settings-grid">
+            <label>Provider<select id="provider-kind"><option value="ollama">Ollama</option><option value="openai-compatible">OpenAI-compatible API</option></select></label>
+            <label>Model<input id="provider-model" type="text" maxlength="200" autocomplete="off" spellcheck="false" list="provider-model-options" placeholder="Model name"><datalist id="provider-model-options"></datalist></label>
+            <label id="provider-base-row" hidden>API base URL<input id="provider-base" type="url" maxlength="500" autocomplete="off" spellcheck="false" placeholder="https://api.openai.com/v1"></label>
+            <label id="provider-key-row">API key<input id="provider-key" type="password" maxlength="1000" autocomplete="off" placeholder="Optional"></label>
+          </div>
+          <div id="provider-hint">Load available models or type a model name above.</div>
+          <div id="provider-test-result" role="status" hidden></div>
+          <div class="settings-actions">
+            <button id="provider-models" type="button" class="plain" data-icon="refresh">Load models</button>
+            <button id="provider-test" type="button" class="secondary">Test connection</button>
+            <button id="provider-save" type="button" class="primary">Save connection</button>
+          </div>
+        </section>
       </div>
-      <!-- Normal chat lives in HIS window: no second window, no browser tab,
-           no separate surface. Bubbles + a composer, run from the chat button. -->
-      <div id="chat" hidden aria-hidden="true">
-        <div id="chat-scroll">
-          <div id="chat-log" role="log" aria-label="Chat with Trace"></div>
-        </div>
-        <div id="chat-composer">
-          <input id="chat-input" type="text" spellcheck="false" autocomplete="off"
-            placeholder="Say anything — Enter to send" aria-label="Chat message"
-            title="Talk with Trace right here">
-          <button id="chat-send" type="button">send</button>
-        </div>
-      </div>
-      <section id="provider-settings" hidden aria-hidden="true" aria-label="Model connection settings">
-        <div class="settings-heading"><span>Model connection</span><span id="provider-status">not connected</span></div>
-        <p class="settings-copy">Use Ollama locally, or connect any OpenAI-compatible API.</p>
-        <div class="settings-grid">
-          <label>Provider<select id="provider-kind"><option value="ollama">Ollama</option><option value="openai-compatible">OpenAI-compatible API</option></select></label>
-          <label>Model<input id="provider-model" type="text" autocomplete="off" list="provider-model-options" placeholder="gpt-4o-mini"><datalist id="provider-model-options"></datalist></label>
-          <label id="provider-base-row">API base<input id="provider-base" type="url" autocomplete="off" placeholder="https://api.openai.com/v1"></label>
-          <label id="provider-key-row">API key<input id="provider-key" type="password" autocomplete="off" placeholder="sk-…"></label>
-        </div>
-        <div class="settings-actions"><button id="provider-models" type="button">Load models</button><button id="provider-test" type="button">Test connection</button><button id="provider-save" type="button">Save connection</button><span id="provider-test-result" hidden></span><span id="provider-hint">Keys are used locally by Trace.</span></div>
-      </section>
-    </div>
+    </main>
   </div>
-</div>
-<script src="hearthling.js"></script>
-<script src="leaf.js"></script>
-<script src="shell.js"></script>
-<script src="trace.js"></script>
+  <script src="hearthling.js"></script>
+  <script src="leaf.js"></script>
+  <script src="shell.js"></script>
+  <script src="trace.js"></script>
 </body>
 </html>
