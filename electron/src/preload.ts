@@ -5,6 +5,8 @@ import { contextBridge, ipcRenderer, IpcRendererEvent } from "electron";
 
 export interface TraceBridge {
   resize: (w: number, h: number) => void;
+  move: (action: "start" | "move" | "end" | "reset") => void;
+  project: (action?: "pick" | "clear") => Promise<string>;
   hide: () => void;
   submit: (text: string, opts?: Record<string, unknown>) => Promise<{ ok: boolean; id?: string; reason?: string }>;
   followUp: (parentId: string, text: string) => Promise<{ ok: boolean; id?: string; reason?: string }>;
@@ -19,6 +21,8 @@ export interface TraceBridge {
     Promise<Record<string, unknown>>;
   cancel: () => Promise<{ ok: boolean }>;
   applyFix: (id: string, dryRun?: boolean) => Promise<Record<string, unknown>>;
+  showComposer: () => void;
+  onCompose: (cb: () => void) => void;
   showResults: () => Promise<{ ok: boolean }>;
   current: () => Promise<{ id: string | null }>;
   history: (query?: string, limit?: number) => Promise<Record<string, unknown>[] | null>;
@@ -34,6 +38,8 @@ export interface TraceBridge {
 
 const api: TraceBridge = {
   resize: (w, h) => ipcRenderer.send("trace:resize", w, h),
+  move: (action) => ipcRenderer.send("trace:move", action),
+  project: (action) => ipcRenderer.invoke("trace:project", action),
   hide: () => ipcRenderer.send("trace:hide"),
   submit: (text, opts) => ipcRenderer.invoke("trace:submit", text, opts ?? {}),
   followUp: (parentId, text) => ipcRenderer.invoke("trace:follow-up", parentId, text),
@@ -44,6 +50,8 @@ const api: TraceBridge = {
   listModels: (config) => ipcRenderer.invoke("trace:list-models", config ?? {}),
   cancel: () => ipcRenderer.invoke("trace:cancel"),
   applyFix: (id, dryRun) => ipcRenderer.invoke("trace:apply-fix", id, !!dryRun),
+  showComposer: () => ipcRenderer.send("trace:compose"),
+  onCompose: (cb) => ipcRenderer.on("trace:compose", () => cb()),
   showResults: () => ipcRenderer.invoke("trace:show-results"),
   current: () => ipcRenderer.invoke("trace:current"),
   history: (query, limit) => ipcRenderer.invoke("trace:history", query ?? "", typeof limit === "number" ? limit : undefined),

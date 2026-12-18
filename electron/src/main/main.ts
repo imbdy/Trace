@@ -33,11 +33,9 @@ import { BackendManager } from "./backend";
 import { ApiError, TraceApi } from "./traceApi";
 import { InvestigationStatus, KNOWN_STAGES, ProgressEvent, ProviderProbe } from "../shared/protocol";
 
-// Ambient cluster: 336px leaf + shadow pad, face row ~170px tall. The window
-// overlaps the top edge (see placement OVERHANG) so it hangs off it.
-const INITIAL_W = 360 + 28;
-const INITIAL_H = 170 + 28;
-const MIN_W = 200, MAX_W = 760, MIN_H = 160, MAX_H = 520;
+// Keep the transparent hit area close to the visible command bar.
+const INITIAL_W = 408, INITIAL_H = 108;
+const MIN_W = 200, MAX_W = 760, MIN_H = 80, MAX_H = 600;
 
 // Trace app identity + icon. Single source: <repo>/assets/icons (SVG master,
 // PNG rasters, multi-size ICO). copy-assets.js mirrors them into dist/icons
@@ -85,6 +83,7 @@ const projectDirArg = (() => {
   const i = argv.indexOf("--project-dir");
   return i >= 0 && argv[i + 1] ? argv[i + 1] : undefined;
 })();
+let projectDir = projectDirArg;
 const backendPort = (() => {
   const i = argv.indexOf("--backend-port");
   const v = i >= 0 ? Number(argv[i + 1]) : NaN;
@@ -107,7 +106,7 @@ const api = new TraceApi(backend.baseUrl);
 let charWin: BrowserWindow | null = null;
 let resultsWin: BrowserWindow | null = null;
 let tray: Tray | null = null;
-let run: { id: string; abort: AbortController } | null = null;
+let run: { id: string; abort: AbortController; mode?: InvestigationStatus["investigation_type"] } | null = null;
 let lastStatus: InvestigationStatus | null = null;
 let display: Electron.Display | null = null;
 
@@ -156,8 +155,19 @@ function homeDisplay(): Electron.Display {
     return screen.getPrimaryDisplay();
   }
 }
+// Store an anchor, not an absolute left edge. Expanding near either side
+// of a monitor stays onscreen, then folds back to the user's original spot.
+let anchor: Electron.Point | null = null;
+let grab: Electron.Point | null = null;
 function perchPos(w: number, h: number): { x: number; y: number } {
   const d = display || screen.getPrimaryDisplay();
+  if (anchor) {
+    const a = d.workArea;
+    return {
+      x: Math.max(a.x, Math.min(a.x + a.width - w, Math.round(anchor.x - w / 2))),
+      y: Math.max(a.y - 10, Math.min(a.y + a.height - h, anchor.y)),
+    };
+  }
   return placement.anchor(d.workArea, w, h, placement.sanitisePosition(cfg.position));
 }
 
@@ -217,12 +227,22 @@ function createCharacter(): BrowserWindow {
 }
 
 function createResults(): BrowserWindow {
+  const area = (display || homeDisplay()).workArea;
+  const width = Math.max(560, Math.min(1120, area.width - 48));
+  const height = Math.max(420, Math.min(800, area.height - 124));
   const win = new BrowserWindow({
-    width: 800,
-    height: 680,
+    width,
+    height,
+    x: area.x + Math.max(0, Math.round((area.width - width) / 2)),
+    y: area.y + Math.max(0, Math.min(area.height - height, Math.max(94, Math.round((area.height - height) / 2)))),
     minWidth: 560,
     minHeight: 420,
     title: "Trace — Investigation results",
+    backgroundColor: "#111317",
+    titleBarStyle: "hidden",
+    ...(process.platform === "darwin"
+      ? { trafficLightPosition: { x: 16, y: 14 } }
+      : { titleBarOverlay: { color: "#111317", symbolColor: "#fafaf8", height: 42 } }),
     icon: traceIconFile(process.platform === "win32"),
     autoHideMenuBar: true,
     show: false,
@@ -233,74 +253,54 @@ function createResults(): BrowserWindow {
       sandbox: true,
     },
   });
-  win.loadFile(distFile("..", "renderer", "results.html"));
   win.setMenu(null);
+  win.on("closed", () => { if (resultsWin === win) resultsWin = null; });
+  // The first request may have created this window. Send only the most recent
+  // selection once the sandboxed listener exists, even after a reload.
+  win.webContents.on("did-finish-load", () => {
+    if (displayed) win.webContents.send("trace:report", displayed);
+  });
+  win.loadFile(distFile("..", "renderer", "results.html"));
   return win;
 }
 
-// Broadcasts a final status to any EXISTING windows only — never creates or
-// shows one. Used for the quiet fix-in-place path and as the fan-out half of
-// showResults.
-function sendReport(status: InvestigationStatus): void {
-  try {
-    charWin?.webContents.send("trace:report", status);
-  } catch {
-    /* ignore */
-  }
-  if (resultsWin && !resultsWin.isDestroyed()) {
-    try {
-      resultsWin.webContents.send("trace:report", status);
-    } catch {
-      /* ignore */
-    }
+let displayed: InvestigationStatus | null = null;
+let selection = 0;
+
+function present(status: InvestigationStatus): void {
+  displayed = status;
+  if (resultsWin && !resultsWin.isDestroyed() && !resultsWin.webContents.isLoadingMainFrame()) {
+    resultsWin.webContents.send("trace:report", status);
   }
 }
 
-function showResults(status?: InvestigationStatus | null): boolean {
-  const st = status ?? lastStatus;
-  if (!st) return false;
-  if (!resultsWin || resultsWin.isDestroyed()) {
-    if (!app.isReady()) return false;
-    resultsWin = createResults();
-  }
-  // Both windows hear the verdict: the results window renders it, the
-  // character window performs it (panel finish + creature state).
-  sendReport(st);
-  if (!resultsWin.isVisible()) {
-    resultsWin.showInactive(); // never steal editor focus on auto-open
-    try {
-      resultsWin.flashFrame(true);
-      setTimeout(() => {
-        try {
-          resultsWin?.flashFrame(false);
-        } catch {
-          /* ignore */
-        }
-      }, 1500);
-    } catch {
-      /* ignore */
-    }
-  } else {
-    try {
-      resultsWin.flashFrame(true);
-      setTimeout(() => {
-        try {
-          resultsWin?.flashFrame(false);
-        } catch {
-          /* ignore */
-        }
-      }, 1200);
-    } catch {
-      /* ignore */
-    }
+// Only the real run can settle the companion. Browsing the archive or
+// reopening a report must never cancel a live request or a chat response.
+function sendReport(status: InvestigationStatus): void {
+  selection++;
+  if (charWin && !charWin.isDestroyed()) charWin.webContents.send("trace:report", status);
+  present(status);
+}
+
+function showResults(status?: InvestigationStatus, manual = true): boolean {
+  if (!app.isReady()) return false;
+  if (!resultsWin || resultsWin.isDestroyed()) resultsWin = createResults();
+  if (!manual && status) sendReport(status);
+  else if (status || lastStatus) present(status || lastStatus!);
+  if (manual) {
+    if (resultsWin.isMinimized()) resultsWin.restore();
+    resultsWin.show();
+    resultsWin.focus();
+  } else if (!resultsWin.isVisible()) {
+    resultsWin.showInactive(); // automatic completions leave editor focus alone
   }
   return true;
 }
 
 function notifyDone(title: string, body: string): void {
   try {
-    if (!mayNudge()) return;
-    const note = new Notification({ title, body, silent: false });
+    if (SMOKE || !mayNudge()) return;
+    const note = new Notification({ title, body, silent: true });
     note.on("click", () => showResults());
     note.show();
   } catch (e) {
@@ -327,15 +327,23 @@ function emitStage(ev: { investigation_id?: string; stage: string; message: stri
   // The latest visible stage doubles as an IN-FLIGHT status so "Open results"
   // during a run shows the running investigation (its current stage) instead
   // of stale last-run data. Only superseded by the real final status.
-  if (ev.investigation_id && run && run.id === ev.investigation_id) {
+  if (ev.investigation_id && run?.id === ev.investigation_id &&
+      !["done", "error", "cancelled"].includes(ev.stage)) {
+    const starting = lastStatus?.investigation_id !== ev.investigation_id;
     lastStatus = {
       investigation_id: ev.investigation_id,
+      investigation_type: run.mode,
       status: "running",
       progress: ev.progress,
       stage: ev.stage,
       report: null,
       error: null,
     };
+    if (starting || displayed?.investigation_id === ev.investigation_id) {
+      if (starting) selection++;
+      if (resultsWin?.isVisible()) present(lastStatus);
+      else displayed = lastStatus;
+    }
   }
   try {
     charWin?.webContents.send("trace:stage", ev);
@@ -415,7 +423,7 @@ async function streamRun(id: string, abort: AbortController, autoFix: boolean): 
       try {
         const st = await api.getStatus(id);
         lastStatus = st;
-        showResults(st);
+        showResults(st, false);
       } catch {
         /* ignore */
       }
@@ -454,7 +462,8 @@ async function streamRun(id: string, abort: AbortController, autoFix: boolean): 
     } else if (status.status === "error") {
       notifyDone("Trace — investigation hit a snag", status.error?.message ?? "See the results window.");
     }
-    showResults(status);
+    if (status.status === "cancelled") sendReport(status);
+    else showResults(status, false);
   } catch (e) {
     if ((e as Error).name === "AbortError") {
       emitStage({ investigation_id: id, stage: "cancelled", message: "Cancelled.", progress: 0 });
@@ -464,7 +473,7 @@ async function streamRun(id: string, abort: AbortController, autoFix: boolean): 
     emitStage({ investigation_id: id, stage: "error", message: shaped.message.slice(0, 300), progress: 0 });
     const st = errorStatus(id, shaped);
     lastStatus = st;
-    showResults(st);
+    showResults(st, false);
   } finally {
     if (run && run.id === id) run = null;
   }
@@ -488,14 +497,14 @@ async function runInvestigation(text: string, opts: Record<string, unknown>, fol
       ? await api.followUp(followUpOf, text)
       : await api.start({
           request_text: text,
-          project_dir: (opts.projectDir as string) || projectDirArg,
-          include_screenshot: true,
+          project_dir: projectDir || (opts.projectDir as string),
+          include_screenshot: opts.includeScreenshot === true,
           screenshot_mode: "active",
           include_clipboard: false,
           auto_fix: autoFix,
           investigation_type: investigationType,
         });
-    run = { id, abort };
+    run = { id, abort, mode: investigationType };
     emitStage({ investigation_id: id, stage: "receive", message: "Sending request…", progress: 0.02 });
     void streamRun(id, abort, autoFix);
     return id;
@@ -511,7 +520,7 @@ async function runInvestigation(text: string, opts: Record<string, unknown>, fol
     // no id yet, so the status honestly carries the empty id placeholder.
     const st = errorStatus("", shaped);
     lastStatus = st;
-    showResults(st);
+    showResults(st, false);
     return null;
   }
 }
@@ -531,6 +540,7 @@ function buildTray(): void {
         { label: run ? "Trace is working…" : "Trace is ready", enabled: false },
         { type: "separator" },
         { label: "Show Trace", click: () => { try { charWin && charWin.show(); } catch { /* ignore */ } } },
+        { label: "Center Trace", click: () => { anchor = null; display = homeDisplay(); reanchor(); charWin?.show(); } },
         { label: "Open results", click: () => showResults() },
         { label: "Check for updates", enabled: app.isPackaged, click: () => { void autoUpdater.checkForUpdates().catch(() => undefined); } },
         { type: "separator" },
@@ -566,6 +576,40 @@ function buildTray(): void {
 
 function setupIpc(): void {
   // Renderer owns cluster geometry: it asks for w/h, main clamps + re-perches.
+  ipcMain.handle("trace:project", async (event, action?: string) => {
+    if (!charWin || charWin.webContents !== event.sender) return "";
+    if (action === "clear") projectDir = projectDirArg;
+    if (action === "pick") {
+      const picked = await dialog.showOpenDialog(charWin, {
+        title: "Choose the project to investigate",
+        defaultPath: projectDir,
+        properties: ["openDirectory"],
+      });
+      if (!picked.canceled && picked.filePaths[0]) projectDir = picked.filePaths[0];
+    }
+    return projectDir || "";
+  });
+
+  ipcMain.on("trace:move", (event, action: string) => {
+    if (!charWin || charWin.webContents !== event.sender) return;
+    const p = screen.getCursorScreenPoint();
+    if (action === "start") {
+      const b = charWin.getBounds();
+      grab = { x: p.x - b.x - b.width / 2, y: p.y - b.y };
+    } else if (action === "cancel") {
+      grab = null;
+    } else if (action === "reset") {
+      grab = anchor = null;
+      display = homeDisplay();
+      reanchor();
+    } else if (grab && (action === "move" || action === "end")) {
+      display = screen.getDisplayNearestPoint(p);
+      anchor = { x: p.x - grab.x, y: p.y - grab.y };
+      reanchor();
+      if (action === "end") grab = null;
+    }
+  });
+
   ipcMain.on("trace:resize", (_e, w: number, h: number) => {
     if (!charWin || charWin.isDestroyed()) return;
     let ww = Math.round(Number(w)), hh = Math.round(Number(h));
@@ -726,13 +770,22 @@ function setupIpc(): void {
   });
   ipcMain.handle("trace:cancel", async () => {
     if (!run) return { ok: false as const };
-    run.abort.abort();
+    // Keep the event stream attached until the server confirms the
+    // cancellation. Aborting it here could leave a permanent "running" view.
+    if (!run.id) return { ok: false as const };
     try {
       await api.cancel(run.id);
+      return { ok: true as const };
     } catch {
-      /* backend may already be done */
+      return { ok: false as const };
     }
-    return { ok: true as const };
+  });
+
+  ipcMain.on("trace:compose", () => {
+    if (!charWin || charWin.isDestroyed()) return;
+    charWin.show();
+    charWin.focus();
+    charWin.webContents.send("trace:compose");
   });
 
   ipcMain.handle("trace:show-results", async () => ({ ok: showResults() }));
@@ -750,9 +803,11 @@ function setupIpc(): void {
 
   ipcMain.handle("trace:show-history", async (_e, id: string) => {
     if (typeof id !== "string" || !id.trim()) return { ok: false as const, reason: "missing_id" };
+    const request = ++selection;
     try {
       const st = await api.getStatus(id.trim());
-      lastStatus = st;
+      if (request !== selection) return { ok: false as const, reason: "superseded" };
+      if (!run) lastStatus = st;
       return { ok: showResults(st) };
     } catch { return { ok: false as const, reason: "not_found" }; }
   });
@@ -842,10 +897,9 @@ async function runSmoke(projectDir: string): Promise<number> {
     return 1;
   }
   const b = charWin.getBounds();
-  // Neo-correct: the window hugs the leaf (336px + pads) and hangs 10px
-  // over the top edge — exact width follows content, not the initial size.
-  A(b.y === -10 && b.width >= 336 && b.width <= 440, "character perched top-center with overhang", JSON.stringify(b));
-  A(b.x >= 0, "character inside workarea", `x=${b.x}`);
+  const area = (display || homeDisplay()).workArea;
+  A(b.y === area.y - 10 && b.width >= 336 && b.width <= 440, "character perched with overhang", JSON.stringify(b));
+  A(b.x >= area.x, "character inside workarea", `x=${b.x}`);
 
   const dom = await charWin.webContents.executeJavaScript(`(() => ({
     hearth: !!document.querySelector('canvas#hearth'),
@@ -883,10 +937,12 @@ async function runSmoke(projectDir: string): Promise<number> {
   A(openState.open === true, "shell click expands the chat");
   A(hb1.width === 632 && hb1.x + hb1.width / 2 === hb0.x + hb0.width / 2,
     "expansion re-perches: he stays in the middle", JSON.stringify(hb1));
-  // The composer now carries a one-line "fix it for me" toggle, so the open
-  // leaf is slightly taller than the collapsed sill — bounded growth only.
-  A(hb1.height >= hb0.height && hb1.height - hb0.height <= 60,
-    "expansion grows only by the composer rows", `${hb0.height} -> ${hb1.height}`);
+  const fits = await charWin.webContents.executeJavaScript(`(() => {
+    const leaf = document.querySelector('#leaf').getBoundingClientRect();
+    return leaf.left >= 0 && leaf.right <= innerWidth && leaf.bottom <= innerHeight;
+  })()`);
+  A(fits && hb1.height > hb0.height && hb1.height <= MAX_H,
+    "composer fits without clipping", `${hb0.height} -> ${hb1.height}`);
   A(openState.focused === "ask-text", "composer focused, ready to type");
   await charWin.webContents.executeJavaScript(`document.querySelector('#leaf-fold').click()`);
   await new Promise((r) => setTimeout(r, 600));
@@ -1066,6 +1122,7 @@ app.on("before-quit", () => {
 function reanchor(): void {
   if (!charWin || charWin.isDestroyed()) return;
   try {
+    if (display) display = screen.getAllDisplays().find((d) => display?.id === d.id) || homeDisplay();
     const [w, h] = charWin.getSize();
     const at = perchPos(w, h);
     charWin.setPosition(at.x, at.y);

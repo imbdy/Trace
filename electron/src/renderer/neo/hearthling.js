@@ -107,9 +107,16 @@
     onDizzy: null,
   };
 
-  const nowS = () => performance.now() / 1000;
+  // Wave, blink and gaze timers use the same timebase as the drawn face.
+  const nowS = () => C.t;
 
   function anim(prop, keys, onComplete) {
+    if (C.reduced) {
+      C[prop] = keys[keys.length - 1][0];
+      requestDraw();
+      if (onComplete) onComplete();
+      return;
+    }
     C.tweens.set(prop, { prop, keys, index: 0, from: C[prop], startMs: performance.now(), onComplete });
     C.locks.add(prop);
   }
@@ -134,6 +141,11 @@
     if (key === C.badgeKey) return;
     C.badgeKey = key;
     const tok = ++C.badgeToken;
+    if (C.reduced) {
+      C.badge = b;
+      C.badgeS = b ? 1 : 0;
+      return;
+    }
     anim('badgeS', [[0, 90, Ease.inOut]]);
     setTimeout(() => {
       if (tok !== C.badgeToken) return;
@@ -151,24 +163,28 @@
     if (STATES.indexOf(base) < 0) return setState('idle');
     if (C.state === base && (!requested || C.expression === requested)) return true;
     C.state = base;
-    setExpression(requested || base);
+    C.eyeOverride = null;
+    C.eyeOverrideUntil = 0;
+    setExpression(requested || (base === 'sleeping' ? 'sleepy' : base));
     C.colT = TINT[base];
     if (!C.locks.has('tint')) C.tint = TINT_K[base];
     setBadge(BADGE[base]);
     if (!C.reduced) {
       if (base === 'success') {
-        // a single quiet settle: one dip, no jump, no sparks â€” done reads as
-        // "he stopped thinking", not a celebration
+        // A single smile and nod acknowledges a real completion.
+        C.eyeOverride = 'happy';
+        C.eyeOverrideUntil = C.t + 0.85;
         anim('oy', [[0.04, 110, Ease.out], [0, 260, Ease.inOut]]);
       } else if (base === 'error') {
         // restrained shake: no, this one is wrong
         anim('ox', [[0.07, 50, Ease.out], [-0.07, 70, Ease.inOut], [0.05, 70, Ease.inOut], [0, 90, Ease.out]]);
       } else if (base === 'listening') {
         // approval: pop up + settle with a soft overshoot, then a gentle bob
-        anim('oy', [[-0.2, 150, Ease.out], [0, 300, Ease.back]]);
+        anim('oy', [[-0.065, 150, Ease.out], [0, 300, Ease.inOut]]);
       }
     }
     if (base !== 'sleeping') blinkSoon();
+    requestDraw();
     return true;
   }
 
@@ -177,6 +193,7 @@
     C.expression = name;
     C.blush = EXPRESSIONS[name].blush || 0;
     if (name !== 'sleepy' && name !== 'sleeping') blinkSoon();
+    requestDraw();
     return true;
   }
 
@@ -229,8 +246,9 @@
   function greet() {
     const t = nowS();
     const tok = ++C.greetToken;
+    if (C.reduced || C.state !== 'idle') return;
     C.waveT0 = t + 0.15; C.waveUntil = t + 1.2;
-    if (!C.reduced) anim('oy', [[-0.14, 200, Ease.out], [0, 320, Ease.back]]);
+    if (!C.reduced) anim('oy', [[-0.06, 180, Ease.out], [0, 300, Ease.inOut]]);
     setTimeout(() => { if (C.greetToken === tok) blink(); }, 600);
     setTimeout(() => { if (C.greetToken === tok) blink(); }, 1300);
   }
@@ -393,7 +411,9 @@
       const ew = R * EYE_W * C.es, eh = R * EYE_H * C.es;
       ctx.save();
       ctx.translate(ex, ey);
-      ctx.scale(fx, fy);
+      // The original dot primitive is circular and ignores the eyelid
+      // tween. Compress in eye space so blinks actually reach the screen.
+      ctx.scale(fx, fy * (shape === 'dot' ? Math.max(.14, C.open) : 1));
       drawEyeShape(ctx, shape, ew, eh);
       ctx.restore();
     }
@@ -619,13 +639,40 @@
   let canvas = null, ctx = null, raf = 0, last = 0;
   let driftSeed = Math.random() * 100;
 
-  function frame(ms) {
-    if (typeof document !== 'undefined' && document.hidden) {
-      last = ms;
-      raf = requestAnimationFrame(frame);
-      return;
+  // Input and busy states get a full-rate frame. Resting on top of an
+  // editor should cost much less, especially when reduced motion is enabled.
+  let timer = 0;
+  function requestDraw() {
+    clearTimeout(timer);
+    if (canvas && !raf && !document.hidden) raf = requestAnimationFrame(frame);
+  }
+  function setReduced(on) {
+    C.reduced = !!on;
+    if (C.reduced) {
+      C.tweens.clear();
+      C.locks.clear();
+      C.badgeToken++;
+      Object.assign(C, {
+        sx: 1, sy: 1, es: 1, open: 1, yaw: 0, pitch: 0, tilt: 0, ox: 0, oy: 0,
+        lookX: 0, lookY: 0, cursorActive: false, eyeOverride: null,
+        waveUntil: 0, puffs: [], particles: [],
+      });
     }
-    const dt = Math.min(0.05, (ms - last) / 1000 || 0.016);
+    requestDraw();
+  }
+  document.addEventListener('visibilitychange', () => {
+    cancelAnimationFrame(raf);
+    raf = 0;
+    last = performance.now();
+    requestDraw();
+  });
+  window.addEventListener('resize', requestDraw);
+  window.matchMedia?.('(prefers-reduced-motion: reduce)').addEventListener('change', (e) => setReduced(e.matches));
+
+  function frame(ms) {
+    raf = 0;
+    if (document.hidden) return;
+    const dt = Math.min(0.08, Math.max(0, (ms - last) / 1000));
     last = ms;
     C.t += dt;
     stepTweens();
@@ -645,7 +692,7 @@
       tp = -0.06;
     }
     const still = (t - (C.lastCursorT || 0)) > 3;
-    if (!C.cursorActive || still) {
+    if ((!C.cursorActive || still) && C.state === 'idle') {
       if (!C.reduced) {
         driftSeed += dt * 0.35;
         ty = Math.sin(driftSeed * 1.3) * 0.16;
@@ -653,10 +700,15 @@
       } else { ty = 0; tp = 0; }
     }
 
+    if (C.typing && C.state === 'idle' && !C.reduced) {
+      ty = .33 + Math.sin(t * 3) * .06;
+      tp = -.28;
+    }
+
     // Coucou's wave sway: during the greet window the head tips gently side to
     // side (port of the `waveStart..waveUntil` tilt at 2π·1.2 Hz).
-    let tiltTarget = 0;
-    if (!C.reduced && t > (C.waveT0 || 0) && t < C.waveUntil) {
+    let tiltTarget = C.typing && !C.reduced && C.state === 'idle' ? .055 : 0;
+    if (!C.typing && C.state === 'idle' && !C.reduced && t > (C.waveT0 || 0) && t < C.waveUntil) {
       tiltTarget = -0.06 + Math.sin(2 * Math.PI * 1.2 * (t - C.waveT0)) * 0.07;
     }
     const kLook = 1 - Math.pow(0.0025, dt);
@@ -681,7 +733,14 @@
     const dotsTarget = (C.state === 'working' || C.state === 'thinking') ? 1 : 0;
     C.dotsA += (dotsTarget - C.dotsA) * (1 - Math.pow(0.001, dt));
 
-    if (t > C.nextBlink && C.state !== 'sleeping') {
+    if (C.reduced) {
+      C.col = TINT[C.state].slice();
+      C.badge = BADGE[C.state];
+      C.badgeS = C.badge ? 1 : 0;
+      C.dotsA = dotsTarget;
+      C.yaw = C.pitch = 0;
+    }
+    if (!C.reduced && t > C.nextBlink && C.state !== 'sleeping') {
       blink();
       if (Math.random() < 0.22 && !C.reduced) setTimeout(() => blink(), 230);
       C.nextBlink = t + 2.2 + Math.random() * 3.2;
@@ -713,18 +772,25 @@
 
     C._frames++; C._fpsT += dt;
     if (C._fpsT >= 0.5) { C.fps = Math.round(C._frames / C._fpsT); C._frames = 0; C._fpsT = 0; }
-    raf = requestAnimationFrame(frame);
+    if (C.reduced) return;
+    const resting = C.state === 'sleeping' || (C.state === 'idle' && (!C.cursorActive || still));
+    if (resting && !C.tweens.size && t >= C.waveUntil && !C.puffs.length) {
+      timer = setTimeout(requestDraw, C.state === 'sleeping' ? 60 : 30);
+    } else requestDraw();
   }
 
   function attach(cv) {
     canvas = cv;
     try { ctx = cv.getContext('2d'); } catch (e) { ctx = null; }
-    if (!raf) { last = performance.now(); raf = requestAnimationFrame(frame); }
+    last = performance.now();
+    requestDraw();
   }
 
   // Cursor in -1..1. Soft-saturated at the edge so far cursors read as
   // "over there", never as eyes pinned at the socket wall.
   function setCursor(nx, ny) {
+    if (C.reduced) return;
+    requestDraw();
     const soft = (n) => {
       const a = Math.abs(n) < 0.07 ? 0 : n;
       return Math.tanh(1.35 * a) / Math.tanh(1.35);
@@ -773,7 +839,14 @@
       if (typeof x === 'number') setCursor(x, typeof y === 'number' ? y : 0);
       if (!C.reduced) anim('sy', [[0.94, 90, Ease.out], [1, 200, Ease.back]]);
     },
-    setReduced(on) { C.reduced = !!on; },
+    setTyping(on) {
+      C.typing = !!on;
+      if (C.typing && !C.reduced && C.state === 'idle') {
+        anim('es', [[1.12, 130, Ease.out], [1, 380, Ease.inOut]]);
+      }
+      requestDraw();
+    },
+    setReduced,
     get reduced() { return C.reduced; },
     testSequence(done) {
       const seq = ['idle', 'working', 'thinking', 'listening', 'success', 'idle'];

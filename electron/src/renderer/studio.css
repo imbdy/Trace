@@ -1,0 +1,150 @@
+/* Type, palette and controls shared by the command panel and report viewer. */
+@font-face {
+  font-family: Archivo;
+  src: url("./fonts/archivo.woff2") format("woff2");
+  font-weight: 100 900;
+  font-stretch: 62% 125%;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("./fonts/jetbrains-mono.woff2") format("woff2");
+  font-display: swap;
+}
+:root {
+  color-scheme: light;
+  --sans: Archivo, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono", Consolas, monospace;
+  --paper: #fafaf8;
+  --sheet: #fff;
+  --wash: #eeefec;
+  --ink: #111317;
+  --body: #363941;
+  --muted: #61636c;
+  --line: #dcddd9;
+  --edge: #bfc0c0;
+  --night: #111317;
+  --blue: #254dff;
+  --blue-hover: #173bde;
+  --accent: #2044e4;
+  --accent-wash: #e8edff;
+  --focus: #526eff;
+  --ok: #087456;
+  --alert: #91500b;
+  --danger: #b62b32;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+  --quick: 150ms;
+  --enter: 280ms;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --paper: #1b1d22;
+  --sheet: #22252b;
+  --wash: #2c3038;
+  --ink: #fafaf8;
+  --body: #dddee4;
+  --muted: #adb0bc;
+  --line: #393d45;
+  --edge: #545964;
+  --accent: #97adff;
+  --accent-wash: #283458;
+  --focus: #91a5ff;
+  --ok: #6de1af;
+  --alert: #ffc685;
+  --danger: #ff9495;
+}
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  color: var(--ink);
+  background: var(--paper);
+  font: 450 14px/1.5 var(--sans);
+  font-kerning: normal;
+  -webkit-font-smoothing: antialiased;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) transparent;
+}
+:where(h1, h2, h3, p, ul, pre) { margin: 0; }
+:where(input, textarea, select, button) {
+  margin: 0;
+  min-width: 0;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+:where(button, select, [role="button"], input[type="checkbox"], input[type="radio"]) { cursor: pointer; }
+:where(button, [role="button"]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  font-weight: 630;
+  line-height: 1.2;
+  user-select: none;
+  transition: background-color var(--quick), color var(--quick), border-color var(--quick),
+    opacity var(--quick), transform var(--quick) var(--ease);
+}
+button:disabled, input:disabled, textarea:disabled, select:disabled { cursor: default; opacity: .52; }
+button:active:enabled { transform: translateY(1px); transition-duration: 70ms; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+::selection { color: white; background: var(--blue); }
+::placeholder { color: var(--muted); opacity: 1; }
+:where(input, textarea) { caret-color: var(--accent); }
+:where(textarea) { resize: none; }
+:where(input, textarea, select, pre, [tabindex]) { scrollbar-width: thin; }
+.icon {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+.signal { color: #4567ff; fill: none; stroke: currentColor; stroke-width: 1.35; pointer-events: none; }
+.wordmark {
+  display: inline-block;
+  flex: none;
+  color: #fff;
+  font: 900 24px/.96 var(--sans);
+  font-variation-settings: "wdth" 116;
+  letter-spacing: -.075em;
+  transform: skewX(-13deg);
+  text-transform: uppercase;
+  user-select: none;
+}
+.primary, .secondary, .plain {
+  min-height: 36px;
+  border-radius: 8px;
+  padding: 0 14px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.primary { background: var(--blue); color: #fff; }
+.primary:enabled:hover { background: var(--blue-hover); }
+.secondary { background: var(--sheet); border: 1px solid var(--line); }
+.secondary:enabled:hover { border-color: var(--edge); background: var(--wash); }
+.plain { color: var(--muted); padding-inline: 10px; }
+.plain:enabled:hover, .icon-btn:enabled:hover { background: var(--wash); color: var(--ink); }
+.icon-btn { flex: none; width: 34px; height: 34px; border-radius: 8px; color: var(--muted); }
+.icon-btn .icon { width: 18px; height: 18px; }
+.mono, kbd { font: 400 12px/1.45 var(--mono); }
+.muted { color: var(--muted); }
+@keyframes arrive {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes turn { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}
