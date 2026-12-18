@@ -1391,7 +1391,10 @@ class InvestigationEngine:
         diff = fix.get("diff") if isinstance(fix, dict) else None
         if not diff or not str(diff).strip():
             return {"ok": False, "applied": False, "reason": "no fix diff proposed"}
-        root = find_project_root(project_dir) if project_dir else None
+        # The agent may have discovered a root without an explicit project
+        # hint. Preview and apply must use the same project as the report.
+        directory = rep.get("project_root") or project_dir
+        root = find_project_root(directory) if directory else None
         if root is None:
             return {"ok": False, "applied": False,
                     "reason": "project root could not be identified"}
@@ -1405,10 +1408,11 @@ class InvestigationEngine:
                         "warnings": warnings}
         result = apply_unified_diff(root, str(diff), dry_run=bool(dry_run))
         out = result.to_dict()
-        out["ok"] = bool(result.applied) if not dry_run else True
-        if not dry_run and not result.applied:
-            out["ok"] = False
-            out.setdefault("reason", "; ".join(result.warnings) or "not applied")
+        # A dry run deliberately never sets "applied". Its success still
+        # requires every target to match the current files.
+        out["ok"] = result.ok if dry_run else result.applied
+        if not out["ok"]:
+            out["reason"] = "; ".join(result.warnings) or "Patch could not be verified."
         return out
 
     def cleanup_backups(self, project_dir: str | None,

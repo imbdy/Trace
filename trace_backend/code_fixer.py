@@ -143,6 +143,16 @@ def apply_unified_diff(
         res.warnings.append("Diff targets no real files; nothing was changed.")
         return res
 
+    # Preflight the entire patch before editing the first file. A stale
+    # second file must not leave a half-applied fix or rotate a good backup.
+    # The write pass still checks each file at the point of use.
+    if not dry_run and (len(by_file) > 1 or res.skipped):
+        check = apply_unified_diff(root, diff, dry_run=True)
+        if not check.ok:
+            res.skipped = check.skipped
+            res.warnings = check.warnings or ["Could not verify every file."]
+            return res
+
     try:
         resolved_root = root.resolve()
     except OSError:
@@ -289,7 +299,7 @@ def apply_unified_diff(
             res.warnings.append(f"Could not apply fix to {rel}: {e}")
             res.skipped.append(rel)
 
-    res.ok = overall_ok or bool(res.applied_files)
+    res.ok = overall_ok and not res.skipped and bool(res.applied_files)
     res.applied = bool(res.applied_files) and not res.dry_run
     if res.dry_run:
         res.applied = False

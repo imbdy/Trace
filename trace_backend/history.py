@@ -55,7 +55,7 @@ class HistoryJournal:
                  create_directory: bool = True):
         self.dir = Path(directory)
         self.max_entries = max(1, int(max_entries))
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         if create_directory:
             try:
                 self.dir.mkdir(parents=True, exist_ok=True)
@@ -85,6 +85,14 @@ class HistoryJournal:
                     tmp.unlink()
             except OSError:
                 pass
+
+    def record_fix(self, inv_id: str, result: dict) -> None:
+        """Update a surviving entry without resurrecting a deleted report."""
+        with self.lock:
+            payload = self.get(inv_id)
+            if payload and isinstance(payload.get("report"), dict):
+                payload["report"]["fix_applied"] = result
+                self.record(inv_id, payload)
 
     def get(self, inv_id: str) -> dict | None:
         p = self._path(inv_id)

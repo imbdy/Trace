@@ -94,6 +94,7 @@ class InvestigationStore:
                  config: TraceConfig | None = None):
         self.engine = engine
         self.jobs: dict[str, _Job] = {}
+        self.edit_lock = threading.Lock()
         self.lock = threading.Lock()
         # History is a convenience, never a dependency: when it is disabled or
         # unavailable, every method below still behaves (recall → 404).
@@ -229,11 +230,13 @@ class InvestigationStore:
         finally:
             done = ProgressEvent(job.id, job.status,
                                  f"Investigation {job.status}.", job.progress)
-            self._publish(job, done)
-            # The terminator MUST reach every subscriber even on a full queue:
-            # without it the SSE loop only ever sees keepalives.
-            self._broadcast(job, None, must=True)
-            self._record(job)
+            try:
+                # A client refreshing history on the final event should
+                # already see this report, even for a very fast investigation.
+                self._record(job)
+            finally:
+                self._publish(job, done)
+                self._broadcast(job, None, must=True)
 
     def _record(self, job: _Job) -> None:
         """Persist the final verdict so it survives a restart."""
@@ -329,6 +332,23 @@ class InvestigationStore:
             return None  # it exists but has no verdict yet
         recalled = self.recall(inv_id)
         return recalled.report if recalled is not None else None
+
+    def apply_fix(self, inv_id: str, dry_run: bool) -> dict | None:
+        """Keep the displayed verdict and the journal aligned with disk."""
+        with self.edit_lock:
+            report = self.resolve_report(inv_id)
+            if report is None:
+                return None
+            previous = report.get("fix_applied")
+            if isinstance(previous, dict) and previous.get("applied"):
+                return {"ok": False, "reason": "This patch was already applied."}
+            project_dir = self.request_context(inv_id).get("project_dir") or None
+            outcome = self.engine.apply_fix(report, project_dir, dry_run=dry_run)
+            if outcome.get("applied") and not dry_run:
+                report["fix_applied"] = dict(outcome)
+                if self.history is not None:
+                    self.history.record_fix(inv_id, outcome)
+            return outcome
 
     def request_context(self, inv_id: str) -> dict:
         """The recorded request (project_dir etc.) for a past investigation."""
@@ -923,8 +943,8 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             if data is None:
                 return
             dry_run = bool(data.get("dry_run", False))
-            report = store.resolve_report(inv_id)
-            if report is None:
+            outcome = store.apply_fix(inv_id, dry_run)
+            if outcome is None:
                 job = store.get(inv_id)
                 if job is not None and job.status == "running":
                     return self._send_json(error_envelope(
@@ -934,9 +954,6 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 return self._send_json(error_envelope(
                     "not_found",
                     f"No completed report for {inv_id} to fix from"), 404)
-            project_dir = store.request_context(inv_id).get("project_dir") or None
-            outcome = store.engine.apply_fix(report, project_dir,
-                                             dry_run=dry_run)
             if outcome.get("ok"):
                 return self._send_json(outcome, 200)
             reason = str(outcome.get("reason", ""))

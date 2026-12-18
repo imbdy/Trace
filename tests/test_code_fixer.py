@@ -52,6 +52,20 @@ class TestApplyDiff(unittest.TestCase):
         self.assertFalse(res.applied)
         self.assertEqual((root / "app.py").read_text(), before)
 
+    def test_late_stale_file_does_not_partially_apply_a_patch(self):
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        before = (root / "app.py").read_bytes()
+        (root / "other.py").write_text("changed since diagnosis\n")
+        diff = GOOD_DIFF + GOOD_DIFF.replace("app.py", "other.py")
+        for dry in (True, False):
+            result = apply_unified_diff(root, diff, dry_run=dry)
+            self.assertFalse(result.ok)
+            self.assertFalse(result.applied)
+            self.assertIn("other.py", result.skipped)
+            self.assertEqual((root / "app.py").read_bytes(), before)
+            self.assertFalse((root / "app.py.trace-bak").exists())
+
     def test_unverified_context_is_refused(self):
         tmp, root = _project()
         self.addCleanup(tmp.cleanup)
@@ -223,6 +237,42 @@ class TestEngineAutoFix(unittest.TestCase):
         self.assertTrue(out.get("ok"))
         self.assertEqual((root / "app.py").read_text(), before)
 
+    def test_preview_does_not_trust_an_old_verification(self):
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        engine = InvestigationEngine(TraceConfig())
+        report = {"project_root": str(root),
+                  "recommended_fix": {"diff": GOOD_DIFF, "diff_verified": True}}
+        self.assertTrue(engine.apply_fix(report, None, dry_run=True)["ok"])
+        source = root / "app.py"
+        source.write_bytes(b"changed since diagnosis\n")
+        preview = engine.apply_fix(report, None, dry_run=True)
+        self.assertFalse(preview["ok"])
+        self.assertIn("app.py", preview["reason"])
+        self.assertEqual(source.read_bytes(), b"changed since diagnosis\n")
+        self.assertFalse((root / "app.py.trace-bak").exists())
+
+    def test_recalled_fix_updates_history_once(self):
+        from trace_backend.server import InvestigationStore
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        config = TraceConfig(history_dir=str(root / "journal"))
+        store = InvestigationStore(InvestigationEngine(config), config)
+        record = {"investigation_id": "case", "status": "done", "report": {
+            "project_root": str(root),
+            "recommended_fix": {"diff": GOOD_DIFF, "diff_verified": True}}}
+        store.history.record("case", record)
+        self.assertTrue(store.apply_fix("case", True)["ok"])
+        self.assertNotIn("fix_applied", store.resolve_report("case"))
+        self.assertTrue(store.apply_fix("case", False)["applied"])
+        reopened = InvestigationStore(InvestigationEngine(config), config)
+        self.assertTrue(reopened.resolve_report("case")["fix_applied"]["applied"])
+        self.assertFalse(reopened.apply_fix("case", False)["ok"])
+        self.assertFalse((root / "app.py.trace-bak-1").exists())
+        reopened.delete_history("case")
+        reopened.history.record_fix("case", {"applied": True})
+        self.assertIsNone(reopened.resolve_report("case"))
+
     def test_apply_report_fix_helper(self):
         tmp, root = _project()
         self.addCleanup(tmp.cleanup)
@@ -246,7 +296,8 @@ class TestApplyFixHttp(unittest.TestCase):
                     "recommended_fix": {"description": "guard",
                                         "diff": GOOD_DIFF}})
 
-        config = TraceConfig(bind_host="127.0.0.1", bind_port=port)
+        config = TraceConfig(bind_host="127.0.0.1", bind_port=port,
+                             history_dir=str(root / "journal"))
         engine = InvestigationEngine(config, ollama=Stub())  # type: ignore[arg-type]
         server = run_server(config, engine=engine, block=False)
         t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -290,6 +341,10 @@ class TestApplyFixHttp(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertTrue(out.get("applied"))
         self.assertIn("if x is None", (root / "app.py").read_text())
+        with urllib.request.urlopen(
+                f"http://127.0.0.1:18795/api/v1/investigations/{inv}") as r:
+            recalled = json.loads(r.read())
+        self.assertTrue(recalled["report"]["fix_applied"]["applied"])
 
     def test_apply_fix_unknown_id_is_404(self):
         import urllib.error
