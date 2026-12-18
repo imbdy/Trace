@@ -1,18 +1,56 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8" />
-<!-- Same policy as the character window (renderer/neo/index.html): local
-     resources only, no remote code, no network beyond the loopback backend. -->
-<meta http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:* ws://127.0.0.1:*; font-src 'self'">
-<link rel="stylesheet" href="./results.css" />
-<link rel="icon" type="image/png" sizes="32x32" href="./trace-32.png">
-<link rel="icon" type="image/png" sizes="16x16" href="./trace-16.png">
-<title>Trace — Investigation results</title>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src http://127.0.0.1:* ws://127.0.0.1:*; font-src 'self'">
+  <title>Trace — Investigations</title>
+  <link rel="icon" type="image/png" sizes="32x32" href="./trace-32.png">
+  <link rel="icon" type="image/png" sizes="16x16" href="./trace-16.png">
+  <link rel="stylesheet" href="./studio.css">
+  <link rel="stylesheet" href="./results.css">
+  <script src="./studio.js"></script>
 </head>
 <body>
-<main id="root"><p class="muted pad">Waiting for an investigation…</p></main>
-<script src="./results.js"></script>
+  <div id="root">
+    <header class="window-bar" data-section="header">
+      <button type="button" id="archive-toggle" class="icon-btn" data-icon="panel" aria-controls="archive" aria-label="Toggle history" title="Toggle history (Ctrl+B)"></button>
+      <div id="trail"><span>Investigations</span></div>
+    </header>
+    <button type="button" id="scrim" aria-label="Close history" tabindex="-1"></button>
+    <aside id="archive" aria-label="Investigation history">
+      <div class="identity" data-signal><span class="wordmark">Trace</span></div>
+      <button type="button" id="new" class="primary" data-icon="plus" title="New investigation (Ctrl+N)">New investigation</button>
+      <label class="search-field" data-icon="search">
+        <input type="search" id="search" class="history-search" aria-label="Search past investigations" placeholder="Search history" autocomplete="off">
+        <kbd>Ctrl K</kbd>
+      </label>
+      <div class="history-list" tabindex="-1" aria-label="Previous investigations"></div>
+      <div id="archive-footer">
+        <span id="history-count" role="status"></span>
+        <button type="button" class="history-clear" data-icon="trash">Clear all</button>
+      </div>
+      <div id="confirm" hidden>
+        <p id="confirm-label"></p>
+        <div class="confirm-actions">
+          <button type="button" class="plain" id="keep">Cancel</button>
+          <button type="button" class="primary" id="remove">Delete</button>
+        </div>
+      </div>
+    </aside>
+    <main id="document">
+      <div id="tools">
+        <nav class="tabbar" data-section="tabs" role="tablist" aria-label="Result sections"></nav>
+        <div class="toolbar-actions">
+          <button id="theme" class="icon-btn" type="button" aria-label="Toggle light and dark appearance" title="Toggle light and dark appearance"><span data-icon="moon"></span><span data-icon="sun"></span></button>
+          <button id="save" type="button" data-icon="save" class="secondary save-btn" disabled title="Save report as Markdown (Ctrl+S)"><span>Save report</span></button>
+        </div>
+      </div>
+      <div id="report"></div>
+      <div id="follow"></div>
+    </main>
+    <div id="message" role="status" hidden></div>
+  </div>
+  <script src="./archive.js"></script>
+  <script src="./results.js"></script>
 </body>
 </html>

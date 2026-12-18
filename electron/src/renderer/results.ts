@@ -1,197 +1,42 @@
-// Results console: a tabbed dev-tool workspace (Answer / Code & Diff /
-// Evidence) built from the backend InvestigationStatus. Incomplete states
-// render as honest banners with a skeleton shimmer. Findings split into
-// verified locations vs unverified hypotheses. Nothing is ever synthesized:
-// missing excerpts/diffs render as missing.
-// Import-free on purpose (see results-types.d.ts): RendererFinding /
-// RendererStatus are renderer-owned structural copies of the contract.
-
-const root = document.querySelector("#root") as HTMLElement;
-let activeInvestigation = "";
-let followUpBusy = false;
-let mount: HTMLElement = root;
+// The application frame, search and history survive new reports. Immutable
+// input from the bridge is normalised before it can reach any DOM control.
+const byId = (id: string) => document.getElementById(id)!;
+const reportHost = byId("report");
+const tabStrip = document.querySelector(".tabbar") as HTMLElement;
+const saveButton = byId("save") as HTMLButtonElement;
+const follow = byId("follow");
+const trail = byId("trail");
+let active: RendererStatus | null = null;
 let activeTab = "answer";
+let noticeTimer = 0;
+const drafts = new Map<string, string>();
+const applied = new Map<string, RendererFixApplied>();
+const archive = createArchive((id) => {
+  if (id) { drafts.delete(id); applied.delete(id); }
+  else { drafts.clear(); applied.clear(); }
+  if (active && active.status !== "running" && (!id || id === active.investigation_id)) empty();
+});
 
-function appHeader(status: RendererStatus): HTMLElement {
-  const header = el("header", "app-header");
-  header.setAttribute("data-section", "header");
-  const brand = el("div", "brand");
-  // Provenance: WHEN was this verdict issued. The contract stores seconds;
-  // a stray ms value is clamped instead of rendering a year-50000 date.
-  let stamp = "";
-  const tsRaw = status.report?.created_at;
-  const ts = typeof tsRaw === "number"
-    ? (tsRaw > 1e12 ? tsRaw : tsRaw * 1000) : NaN;
-  if (status.status === "done" && Number.isFinite(ts)) {
-    const d = new Date(ts);
-    stamp = ` · Diagnosed ${d.toLocaleString()}`;
-  }
-  const sub = el("span", "brand-sub", (status.investigation_id || "") + stamp);
-  if (Number.isFinite(ts)) sub.title = `Issued ${new Date(ts).toISOString()} (UTC)`;
-  brand.append(el("span", "brand-mark", "✦"), el("span", "brand-name", "Trace"), sub);
-  const state = status.status === "done" ? "Ready" : status.status === "running" ? "Working" : "Needs attention";
-  const mode = modeTitle(status.investigation_type);
-  const side = el("div", "header-side");
-  side.append(el("span", `state-pill ${status.status}`, state),
-    el("span", `state-pill mode-${String(status.investigation_type || "debug")}`, mode),
-    // File-level counterpart of the trust surface's Copy buttons: the export
-    // is the same honest mirror (verified/unverified separated, locations
-    // kept), and never writes without the OS save dialog.
-    saveReportButton(status));
-  header.append(brand, side);
-  return header;
-}
-
-function saveReportButton(status: RendererStatus): HTMLButtonElement {
-  const b = el("button", "open-btn save-btn", "Save report") as HTMLButtonElement;
-  b.setAttribute("aria-label", "Save the report as a Markdown file");
-  b.disabled = status.status === "running";
-  b.addEventListener("click", async () => {
-    const back = "Save report";
-    b.disabled = true;
-    try {
-      const res = await window.trace.saveReport(status);
-      if (res && res.ok) {
-        b.textContent = "Saved";
-        setTimeout(() => { b.textContent = back; }, 1600);
-      } else if (res && res.reason === "canceled") {
-        b.textContent = back;
-      } else {
-        const err = res && res.error;
-        b.textContent = "Could not save";
-        console.log("save-report failed: " + (err || (res && res.reason) || "unknown"));
-        setTimeout(() => { b.textContent = back; }, 2400);
-      }
-    } catch {
-      b.textContent = "Could not save";
-      setTimeout(() => { b.textContent = back; }, 2400);
-    }
-    b.disabled = status.status === "running";
-  });
+function button(cls: string, label?: string): HTMLButtonElement {
+  const b = el("button", cls, label) as HTMLButtonElement;
+  b.type = "button";
   return b;
 }
-
-function historyBar(): HTMLElement {
-  const bar = el("section", "history-bar");
-  const head = el("div", "history-head");
-  head.appendChild(el("span", "history-title", "Past investigations"));
-  const search = el("input", "history-search") as HTMLInputElement;
-  search.placeholder = "Search…"; search.type = "search";
-  search.setAttribute("aria-label", "Search past investigations");
-  // Deleting is destructive, so "Clear all" is a two-step control: the first
-  // click arms it, the second within a few seconds performs the clear.
-  const clear = el("button", "history-clear", "Clear all") as HTMLButtonElement;
-  clear.title = "Delete every saved investigation";
-  const resetClear = (): void => {
-    clearArmed = false;
-    clear.disabled = false;
-    clear.classList.remove("armed");
-    clear.textContent = "Clear all";
-  };
-  let clearArmed = false;
-  let clearTimer: ReturnType<typeof setTimeout> | null = null;
-  clear.addEventListener("click", async (ev) => {
-    ev.stopPropagation();
-    if (!clearArmed) {
-      clearArmed = true;
-      clear.classList.add("armed");
-      clear.textContent = "Confirm clear";
-      if (clearTimer !== null) clearTimeout(clearTimer);
-      clearTimer = setTimeout(resetClear, 4000);
-      return;
-    }
-    if (clearTimer !== null) clearTimeout(clearTimer);
-    clearArmed = false;
-    clear.disabled = true;
-    clear.textContent = "Clearing…";
-    const res = await window.trace.clearHistory().catch(() => null);
-    if (!res || res.ok !== true) {
-      clear.textContent = "Clear failed";
-      setTimeout(resetClear, 2400);
-      return;
-    }
-    clear.textContent = "Cleared";
-    setTimeout(resetClear, 1400);
-    void refresh();
-  });
-  const tools = el("div", "history-tools");
-  tools.append(search, clear);
-  head.appendChild(tools); bar.appendChild(head);
-  const list = el("div", "history-list");
-  // Out-of-order guard: every refresh gets a token; stale responses are
-  // dropped instead of overwriting a newer view.
-  let searchToken = 0;
-  let searchTimer: ReturnType<typeof setTimeout> | null = null;
-  // How many entries the current window shows. The backend journal can hold
-  // more than the initial view ("show older" widens the window; the search
-  // depth grows with it). A page exactly filling the window keeps the
-  // affordance; a short page means everything is visible and it disappears.
-  let visible = 50;
-  const refresh = async (): Promise<void> => {
-    const token = ++searchToken;
-    list.replaceChildren(el("span", "muted", "Loading history…"));
-    const entries = await window.trace.history(search.value, visible).catch(() => null);
-    if (token !== searchToken) return;
-    list.replaceChildren();
-    // null (backend down) and [] (nothing recorded) are different states —
-    // never render an outage as "no past investigations".
-    if (!entries) { list.appendChild(el("span", "muted", "History unavailable.")); return; }
-    if (!entries.length) { list.appendChild(el("span", "muted", "No past investigations yet.")); return; }
-    for (const item of entries) {
-      if (!item || typeof item !== "object") continue;
-      const o = item as Record<string, unknown>;
-      const id = asString(o.investigation_id);
-      if (!id) continue;
-      const card = el("div", "history-card");
-      const button = el("button", "history-item") as HTMLButtonElement;
-      const summary = asString(o.summary).trim() ? asString(o.summary) : "Investigation";
-      // Contract timestamps are seconds; clamp a stray ms value instead of
-      // rendering a year-50000 date. The mode is part of the entry's identity.
-      const ts = typeof o.created_at === "number"
-        ? (o.created_at > 1e12 ? o.created_at : o.created_at * 1000)
-        : NaN;
-      const date = Number.isFinite(ts) ? new Date(ts).toLocaleString() : "";
-      const meta = [modeTitle(o.investigation_type), date].filter(Boolean).join(" · ");
-      button.append(el("span", "history-summary", summary), el("span", "history-date", meta));
-      button.addEventListener("click", () => void window.trace.showHistory(id));
-      const del = el("button", "history-delete", "×") as HTMLButtonElement;
-      del.title = `Delete "${summary}" from history`;
-      del.setAttribute("aria-label", `Delete "${summary}" from history`);
-      del.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        del.disabled = true;
-        del.textContent = "…";
-        const res = await window.trace.deleteHistory(id).catch(() => null);
-        if (!res || res.ok !== true) {
-          del.textContent = "!";
-          del.title = (res && (res.error || res.reason)) || "Could not delete";
-          setTimeout(() => {
-            del.disabled = false;
-            del.textContent = "×";
-            del.title = `Delete "${summary}" from history`;
-          }, 2400);
-          return;
-        }
-        void refresh();
-      });
-      card.append(button, del);
-      list.appendChild(card);
-    }
-    if (entries.length >= visible) {
-      const more = el("button", "history-more", "Show older") as HTMLButtonElement;
-      more.setAttribute("aria-label", `Show older investigations (showing the newest ${visible})`);
-      more.addEventListener("click", () => { visible += 50; void refresh(); });
-      list.appendChild(more);
-    }
-  };
-  // Debounce keystrokes so the journal is not re-read on every character;
-  // the token guard above keeps late replies from overwriting the newest.
-  search.addEventListener("input", () => {
-    if (searchTimer !== null) clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => void refresh(), 250);
-  });
-  bar.appendChild(list); void refresh();
-  return bar;
+function reportDate(raw: unknown): Date | null {
+  if (typeof raw !== "number" || raw <= 0) return null;
+  const date = new Date(raw > 1e12 ? raw : raw * 1000);
+  return Number.isFinite(date.getTime()) ? date : null;
+}
+function toast(text: string): void {
+  const message = byId("message");
+  message.hidden = false;
+  message.textContent = text;
+  clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => { message.hidden = true; }, 4600);
+}
+function shortText(text: string, max: number): string {
+  const value = text.replace(/\s+/g, " ").trim();
+  return value.length > max ? value.slice(0, max - 1).trimEnd() + "…" : value;
 }
 
 function el(tag: string, cls: string, text?: string): HTMLElement {
@@ -258,14 +103,20 @@ function normalizeStatus(raw: unknown): RendererStatus {
       ? r.findings.map(normalizeFinding).filter((f): f is RendererFinding => f !== null)
       : [];
     const fixRaw = r.recommended_fix;
-    const fix = fixRaw && typeof fixRaw === "object" && !Array.isArray(fixRaw)
-      ? fixRaw as RendererFix : null;
+    const patch = fixRaw && typeof fixRaw === "object" && !Array.isArray(fixRaw)
+      ? fixRaw as Record<string, unknown> : null;
+    const fix = patch ? {
+      description: asString(patch.description),
+      diff: asString(patch.diff),
+      diff_verified: patch.diff_verified === true,
+      rationale: asString(patch.rationale),
+    } : null;
     const appliedRaw = r.fix_applied && typeof r.fix_applied === "object" && !Array.isArray(r.fix_applied)
-      ? r.fix_applied as RendererFixApplied : null;
+      ? r.fix_applied as Record<string, unknown> : null;
     report = {
       summary: asString(r.summary),
       root_cause: asString(r.root_cause),
-      confidence: asString(r.confidence) || "low",
+      confidence: ["low", "medium", "high"].includes(asString(r.confidence)) ? asString(r.confidence) : "unknown",
       confidence_rationale: asString(r.confidence_rationale),
       findings,
       recommended_fix: fix,
@@ -273,7 +124,15 @@ function normalizeStatus(raw: unknown): RendererStatus {
       needs_more_info: asStringList(r.needs_more_info),
       evidence_summary: asString(r.evidence_summary),
       warnings: asStringList(r.warnings),
-      fix_applied: appliedRaw,
+      project_root: asString(r.project_root),
+      follow_up_of: asString(r.follow_up_of),
+      fix_applied: appliedRaw ? {
+        applied: appliedRaw.applied === true && appliedRaw.dry_run !== true,
+        applied_files: asStringList(appliedRaw.applied_files),
+        backup_paths: asStringList(appliedRaw.backup_paths),
+        warnings: asStringList(appliedRaw.warnings),
+        dry_run: appliedRaw.dry_run === true,
+      } : null,
       created_at: typeof r.created_at === "number"
         ? r.created_at
         : asString(r.created_at) || null,
@@ -285,34 +144,13 @@ function normalizeStatus(raw: unknown): RendererStatus {
       ? status : "error",
     progress: typeof st.progress === "number" ? st.progress : 0,
     stage: asString(st.stage),
-    investigation_type: asString(st.investigation_type) || "debug",
+    investigation_type: modeTitle(st.investigation_type).toLowerCase(),
     report,
     error: st.error && typeof st.error === "object" && !Array.isArray(st.error)
-      ? st.error as RendererStatus["error"] : null,
+      ? { code: asString((st.error as Record<string, unknown>).code),
+          message: asString((st.error as Record<string, unknown>).message),
+          hint: asString((st.error as Record<string, unknown>).hint) } : null,
   };
-}
-
-function esc(s: string): string {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-
-function highlight(code: string): string {
-  let h = esc(code);
-  const stash: string[] = [];
-  const keep = (m: string) => { stash.push(m); return `\u0000${stash.length - 1}\u0000`; };
-  h = h
-    .replace(/("[^"\n]*"|'[^'\n]*'|"""[\s\S]*?"""|'''[\s\S]*?''')/g, keep)
-    .replace(/(#[^\n]*|\/\/[^\n]*)/g, keep);
-  h = h
-    .replace(/\b(def|class|return|if|elif|else|for|while|import|from|as|with|try|except|finally|raise|assert|pass|break|continue|lambda|yield|await|async|None|True|False|new|function|const|let|var|interface|type|struct|fn|pub|match|switch|case|null|this|self|static|void|int|string|bool|public|private|using|namespace)\b/g,
-      '<span class="tok-kw">$1</span>')
-    .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
-  h = h.replace(/\u0000(\d+)\u0000/g, (_m, i: string) => {
-    const orig = stash[Number(i)];
-    const cls = /^(#|\/\/)/.test(orig) ? "tok-com" : "tok-str";
-    return `<span class="${cls}">${orig}</span>`;
-  });
-  return h;
 }
 
 function locationLabel(f: RendererFinding): string {
@@ -322,467 +160,584 @@ function locationLabel(f: RendererFinding): string {
   return `${f.file_path}:${f.start_line}–${f.end_line}`;
 }
 
-function codeBlock(code: string): HTMLElement {
-  const pre = el("pre", "code");
-  pre.innerHTML = highlight(code);
-  return pre;
-}
 
-function diffBlock(diff: string): HTMLElement {
-  // Unified-diff viewer: added/removed/hunk lines get their own wash.
-  const pre = document.createElement("pre");
-  pre.className = "code";
-  for (const raw of diff.split("\n")) {
-    const line = document.createElement("span");
-    const first = raw.charAt(0);
-    if ((first === "+" && raw.slice(0, 3) !== "+++") || (first === "-" && raw.slice(0, 3) !== "---")) {
-      line.className = first === "+" ? "dl add" : "dl del";
-      line.textContent = raw;
-    } else if (raw.slice(0, 2) === "@@") {
-      line.className = "dl hunk";
-      line.textContent = raw;
-    } else {
-      line.textContent = raw;
-    }
-    pre.appendChild(line);
-    pre.appendChild(document.createTextNode("\n"));
+// Tokenise into text nodes. Source, annotations and paths are never HTML,
+// and the exact original text (including indentation) is used for copying.
+function highlight(pre: HTMLElement, code: string): void {
+  if (code.length > 60000) { pre.textContent = code; return; }
+  const tokens = /("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')|(#.*|\/\/.*)|\b(\d+(?:\.\d+)?)\b|\b(def|class|return|if|elif|else|for|while|import|from|as|with|try|except|finally|raise|assert|pass|break|continue|lambda|yield|await|async|None|True|False|new|function|const|let|var|interface|type|struct|fn|pub|match|switch|case|null|true|false|this|self|static|void|int|string|bool|public|private|using|namespace)\b/g;
+  let last = 0, match: RegExpExecArray | null;
+  while ((match = tokens.exec(code))) {
+    const cls = match[1] ? "tok-str" : match[2] ? "tok-com" : match[3] ? "tok-num" : "tok-kw";
+    pre.append(code.slice(last, match.index), el("span", cls, match[0]));
+    last = tokens.lastIndex;
   }
-  return pre;
+  pre.append(code.slice(last));
 }
 
-function fixedLines(diff: string): string {
-  const added = diff.split("\n")
-    .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
-    .map((line) => line.slice(1))
-    .join("\n")
-    .trim();
-  return added || diff.trim();
-}
-
-// Copy button for the trust surface. Follows the evidence-copy contract:
-// copied text PRESERVES its provenance context (where a finding came from),
-// and the honest fallback never pretends a copy succeeded.
-function copyButton(getText: () => string, small = false): HTMLButtonElement {
-  const b = el("button", small ? "copy-btn copy-mini" : "copy-btn", "Copy") as HTMLButtonElement;
-  b.addEventListener("click", async () => {
+function copyButton(text: string): HTMLButtonElement {
+  const b = button("copy-btn", "Copy");
+  b.prepend(Studio.icon("copy"));
+  let timer = 0;
+  b.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(getText());
-      b.textContent = "Copied";
-      setTimeout(() => { b.textContent = "Copy"; }, 1400);
-    } catch {
-      b.textContent = "Select and copy";
-    }
-  });
+      await navigator.clipboard.writeText(text);
+      b.replaceChildren(Studio.icon("check"), "Copied");
+      clearTimeout(timer);
+      timer = window.setTimeout(() => b.replaceChildren(Studio.icon("copy"), "Copy"), 1500);
+    } catch { toast("Clipboard unavailable. Select the text and copy it manually."); }
+  };
   return b;
 }
 
-// A labelled block whose Copy button carries context into the clipboard.
-function factBox(barLabel: string, node: HTMLElement, getText: () => string): HTMLElement {
-  const box = el("div", "copy-box");
-  const bar = el("div", "copy-bar");
-  bar.appendChild(el("span", "copy-label", barLabel));
-  bar.appendChild(copyButton(getText));
-  box.append(bar, node);
+function codeBox(label: string, text: string, kind: "source" | "diff" | "raw" = "source", copy = text): HTMLElement {
+  const box = el("div", "code-box");
+  const bar = el("div", "code-bar");
+  bar.append(Studio.icon(kind === "diff" ? "diff" : "code"), el("span", "code-label", label), copyButton(copy));
+  const pre = el("pre", "code");
+  pre.tabIndex = 0;
+  pre.setAttribute("aria-label", label);
+  if (kind === "diff") {
+    const lines = text.split("\n");
+    if (!lines[lines.length - 1]) lines.pop();
+    for (const line of lines) {
+      const cls = /^(--- |\+\+\+ )/.test(line) ? "file" : line.startsWith("@@") ? "hunk"
+        : line.startsWith("+") ? "add" : line.startsWith("-") ? "del" : "context";
+      pre.append(el("span", "dl " + cls, line), "\n");
+    }
+  } else if (kind === "source") highlight(pre, text);
+  else pre.textContent = text;
+  box.append(bar, pre);
   return box;
 }
 
-function copyBox(code: string): HTMLElement {
-  return factBox("Fixed lines", codeBlock(code), () => code);
+function info(text: string, tone = "muted"): HTMLElement {
+  const item = el("p", "info " + tone);
+  item.append(Studio.icon(tone === "ok" ? "verified" : tone === "warn" ? "warn" : "info"), el("span", "", text));
+  return item;
 }
-
-// Finding excerpts copy WITH their location line — a snippet pasted into a
-// report or chat proof without "where it came from" is not evidence.
-function excerptBox(location: string, code: string): HTMLElement {
-  return factBox(`Excerpt — ${location}`, codeBlock(code),
-    () => `${location}\n${code}`);
-}
-
-function applyBox(invId: string, verified: boolean): HTMLElement {
-  const box = el("div", "copy-box");
-  const bar = el("div", "copy-bar");
-  bar.appendChild(el("span", "copy-label", verified ? "Verified patch" : "Unverified patch"));
-  const actions = el("span", "apply-actions");
-  const preview = el("button", "copy-btn", "Preview (dry run)") as HTMLButtonElement;
-  const button = el("button", "copy-btn", "Apply fix to files") as HTMLButtonElement;
-  const note = el("p", "muted", verified ? "backup kept (*.trace-bak)" : "cannot auto-apply: unverified");
-  if (!verified || !invId) { button.disabled = true; preview.disabled = true; }
-  // Dry run: the backend verifies the diff against the current files and
-  // reports what WOULD change — it never writes (contract: dry_run: true).
-  // The outcome is stated exactly as strongly as the backend stated it.
-  preview.addEventListener("click", async () => {
-    preview.disabled = true;
-    note.className = "muted";
-    note.textContent = "Checking the patch against the current files (no writes)…";
-    try {
-      const bridge = window.trace as unknown as {
-        applyFix?: (id: string, dryRun?: boolean) => Promise<Record<string, unknown>>;
-      };
-      if (!bridge.applyFix) {
-        note.textContent = "Update Trace to preview fixes.";
-        return;
-      }
-      const res = await bridge.applyFix(invId, true) as {
-        ok?: boolean; applied_files?: string[]; warnings?: string[];
-        reason?: string; error?: string;
-      };
-      if (res && res.ok) {
-        const files = (res.applied_files || []).join(", ");
-        const warn = (res.warnings || []).length ? ` Warnings: ${(res.warnings || []).join(" ")}` : "";
-        note.textContent = `Preview: applicable${files ? ` to ${files}` : ""}. No files were written.${warn}`;
-      } else {
-        note.textContent = `Preview: not applicable — ${(res && (res.reason || res.error)) || "see warnings"}`;
-      }
-    } catch (e) {
-      note.textContent = `Preview failed: ${(e as Error).message}`;
-    }
-    preview.disabled = false;
-  });
-  button.addEventListener("click", async () => {
-    button.disabled = true;
-    note.className = "muted";
-    note.textContent = "Applying…";
-    try {
-      const bridge = window.trace as unknown as { applyFix?: (id: string) => Promise<Record<string, unknown>> };
-      if (!bridge.applyFix) { note.textContent = "Update Trace to apply fixes."; return; }
-      const res = await bridge.applyFix(invId) as { ok?: boolean; applied?: boolean; applied_files?: string[]; reason?: string; error?: string };
-      if (res && (res.ok || res.applied)) {
-        note.textContent = `Applied to ${(res.applied_files || []).join(", ") || "files"}. Backups kept.`;
-      } else {
-        note.textContent = `Not applied: ${(res && (res.reason || res.error)) || "see warnings"}`;
-        button.disabled = false;
-      }
-    } catch (e) {
-      note.textContent = `Not applied: ${(e as Error).message}`;
-      button.disabled = false;
-    }
-  });
-  actions.append(preview, button);
-  bar.appendChild(actions);
-  box.append(bar, note);
-  return box;
-}
-
-function findingCard(f: RendererFinding): HTMLElement {
-  const card = el("div", "card");
-  card.setAttribute("data-finding", f.verified ? "verified" : "hypothesis");
-  const top = el("div", "top");
-  top.appendChild(el("span", "title", f.title || "Finding"));
-  const badges = el("div", "top-badges");
-  if (f.severity) badges.appendChild(el("span", `severity sev-${f.severity}`, f.severity));
-  badges.appendChild(el("span", f.verified ? "verified" : "unverified",
-    f.verified ? "✓ verified" : "unverified — hypothesis"));
-  top.appendChild(badges);
-  card.appendChild(top);
-
-  const loc = el("div", "loc");
-  const link = el("span", "link", locationLabel(f));
-  link.addEventListener("click", () => void openAt(f));
-  loc.appendChild(link);
-  if (f.file_path) {
-    const btn = el("button", "open-btn", `Open at line ${f.start_line || "?"}`) as HTMLButtonElement;
-    btn.addEventListener("click", () => void openAt(f));
-    loc.appendChild(btn);
-  }
-  card.appendChild(loc);
-
-  const note = el("p", f.verified ? "note ok" : "note warn",
-    f.verified ? "Verified against files on disk."
-      : `UNVERIFIED — treat as hypothesis, not fact. ${
-          f.code_excerpt ? "Location could not be confirmed on disk."
-          : "No code excerpt was returned for this location."}`);
-  card.appendChild(note);
-  if (f.explanation) card.appendChild(el("p", "", f.explanation));
-  if (f.code_excerpt) card.appendChild(excerptBox(locationLabel(f), f.code_excerpt));
-  else if (f.verified) card.appendChild(el("p", "note warn", "Excerpt unavailable."));
-  if (f.evidence) {
-    // Evidence copies back to the clipboard with its source location —
-    // a pasted traceback is only useful next to where it came from.
-    const evrow = el("div", "evlabel-row");
-    evrow.appendChild(el("p", "evlabel", "Evidence"));
-    evrow.appendChild(copyButton(
-      () => `Evidence — ${locationLabel(f)}\n${f.evidence}`, true));
-    card.appendChild(evrow);
-    card.appendChild(el("pre", "evtext", f.evidence));
-  }
-  if (f.git_context) card.appendChild(el("p", "gitctx", f.git_context));
-  return card;
-}
-
-async function openAt(f: RendererFinding): Promise<void> {
-  if (!f.file_path) return;
-  const res = await window.trace.openFile(
-    f.file_path,
-    f.start_line && f.start_line > 0 ? f.start_line : undefined,
-    activeInvestigation || undefined);
-  const r = (res || {}) as { ok?: boolean; note?: string; error?: string };
-  // The backend owns the claim: its note states exactly what opened (a real
-  // editor at a line, or the OS default handler without one).
-  const note = el("p", "open-note",
-    r.ok
-      ? (r.note || "Opened with the OS default handler. Line navigation depends on editor integration.")
-      : `Could not open file: ${r.error ?? "unknown error"}`);
-  root.appendChild(note);
-  setTimeout(() => note.remove(), 8000);
-}
-
-function bulletList(items: string[], cls = ""): HTMLElement {
-  const ul = el("ul", "tight");
-  if (cls) ul.classList.add(cls);
-  for (const t of items) {
-    const li = document.createElement("li");
-    li.textContent = t;
-    ul.appendChild(li);
-  }
+function bulletList(items: string[]): HTMLElement {
+  const ul = el("ul", "notes");
+  for (const text of items) ul.append(el("li", "", text));
   return ul;
 }
 
-function banner(text: string, kind: "error" | "info"): void {
-  const b = el("div", `banner ${kind}`, text);
-  b.setAttribute("data-section", "banner");
-  mount.appendChild(b);
-}
+function patchControls(status: RendererStatus): HTMLElement {
+  const report = status.report!;
+  const id = status.investigation_id;
+  const holder = el("div", "patch-actions");
+  const outcome = el("p", "outcome");
+  outcome.setAttribute("role", "status");
+  const preview = button("secondary preview", "Preview");
+  preview.title = "Check against current files without writing any changes";
+  const apply = button("primary apply", "Apply fix");
+  apply.append(Studio.icon("arrow"));
+  const actions = el("div", "patch-buttons");
+  actions.append(preview, apply);
+  holder.append(outcome, actions);
 
-function skeleton(): void {
-  const s = el("div", "skeleton");
-  s.append(el("div", "sk w80"), el("div", "sk"), el("div", "sk w60"),
-    el("div", "sk tall"));
-  mount.appendChild(s);
-}
-
-// Tab bar per the WAI-ARIA Tabs pattern (minus noise we cannot honestly
-// provide): roving tabindex, Left/Right/Home/End cycling, and because every
-// panel is already in the DOM (zero-latency document switching), focus
-// follows the pattern's "automatic activation" recommendation.
-function tabbar(tabs: [string, string][], onPick: (id: string) => void): HTMLElement {
-  const bar = el("nav", "tabbar");
-  bar.setAttribute("data-section", "tabs");
-  bar.setAttribute("role", "tablist");
-  bar.setAttribute("aria-label", "Result sections");
-  const buttons: Record<string, HTMLButtonElement> = {};
-  const order = tabs.map(([id]) => id);
-  for (const [id, label] of tabs) {
-    const b = el("button", "tab" + (id === activeTab ? " active" : ""), label) as HTMLButtonElement;
-    b.setAttribute("role", "tab");
-    b.id = `tab-${id}`;
-    b.setAttribute("aria-controls", `panel-${id}`);
-    b.setAttribute("aria-selected", id === activeTab ? "true" : "false");
-    b.tabIndex = id === activeTab ? 0 : -1;
-    b.addEventListener("click", () => onPick(id));
-    (b as HTMLButtonElement & { dataset: DOMStringMap }).dataset.tab = id;
-    buttons[id] = b;
-    bar.appendChild(b);
+  function showApplied(result: RendererFixApplied): void {
+    actions.hidden = true;
+    if (active === status) {
+      const heading = byId("panel-answer")?.querySelector(".solution-title h2");
+      const codeTitle = byId("panel-code")?.querySelector("h1");
+      if (heading) heading.textContent = "Applied fix";
+      if (codeTitle) codeTitle.textContent = "Applied patch";
+    }
+    outcome.className = "outcome ok";
+    outcome.textContent = "Applied" + (result.applied_files.length ? " to " + result.applied_files.join(", ") : "") +
+      ". Backups kept." + (result.warnings.length ? " " + result.warnings.join(" ") : "");
+    outcome.title = result.backup_paths.join("\n");
   }
-  bar.addEventListener("keydown", (e) => {
-    const k = e.key;
-    if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(k)) return;
-    const cur = document.activeElement as HTMLElement | null;
-    if (!cur || !cur.dataset || cur.dataset.tab === undefined) return;
-    e.preventDefault();
-    let idx = order.indexOf(cur.dataset.tab);
-    if (idx < 0) idx = 0;
-    if (k === "ArrowRight") idx = (idx + 1) % order.length;
-    else if (k === "ArrowLeft") idx = (idx - 1 + order.length) % order.length;
-    else if (k === "Home") idx = 0;
-    else idx = order.length - 1;
-    buttons[order[idx]].focus();
-    onPick(order[idx]);
-  });
-  return bar;
+  const previous = applied.get(id) || report.fix_applied;
+  if (previous?.applied) { showApplied(previous); return holder; }
+  if (!id || report.recommended_fix?.diff_verified !== true || status.investigation_type !== "debug") {
+    return info(status.investigation_type !== "debug" ? "Read-only investigation." :
+      "Unverified patch. Review the diff against your files before making changes.", "warn");
+  }
+  outcome.textContent = "Verified patch · A backup will be kept.";
+  async function run(dry: boolean): Promise<void> {
+    if (apply.disabled || preview.disabled || applied.has(id)) return;
+    apply.disabled = preview.disabled = true;
+    outcome.className = "outcome";
+    outcome.textContent = dry ? "Checking current files…" : "Applying patch…";
+    try {
+      const result = await window.trace.applyFix(id, dry);
+      if (!result?.ok && result?.applied !== true) {
+        throw new Error(asString(result?.reason) || asString(result?.error) || "No result from the backend.");
+      }
+      const files = asStringList(result.applied_files);
+      const warnings = asStringList(result.warnings);
+      if (dry && (!files.length || asStringList(result.skipped).length)) {
+        throw new Error(warnings.join(" ") || "The complete patch could not be verified against current files.");
+      }
+      if (dry) {
+        outcome.className = "outcome ok";
+        outcome.textContent = "Preview passed" + (files.length ? " for " + files.join(", ") : "") +
+          ". No files written. " + warnings.join(" ");
+      } else if (result.applied === true && !result.dry_run) {
+        const state = { applied: true, applied_files: files, backup_paths: asStringList(result.backup_paths),
+          dry_run: false, warnings };
+        applied.set(id, state);
+        report.fix_applied = state;
+        showApplied(state);
+        if (active !== status) toast("Patch applied. Backups kept.");
+      } else throw new Error("The backend did not confirm any edits.");
+    } catch (error) {
+      outcome.className = "outcome warn";
+      outcome.textContent = (dry ? "Preview failed. " : "Patch not applied. ") + (error as Error).message;
+    } finally {
+      apply.disabled = preview.disabled = false;
+    }
+  }
+  preview.onclick = () => void run(true);
+  apply.onclick = () => void run(false);
+  return holder;
 }
 
-// The panel side of the same pattern: ids + aria-labelledby + a tabindex so
-// keyboard users land (and scroll) inside long evidence panels.
-function panelSection(active: boolean, id: string): HTMLElement {
-  const s = el("section", "tabpanel" + (active ? " active" : ""));
-  s.setAttribute("role", "tabpanel");
-  s.id = `panel-${id}`;
-  s.setAttribute("aria-labelledby", `tab-${id}`);
-  s.tabIndex = 0;
-  return s;
+async function openAt(f: RendererFinding, id: string): Promise<void> {
+  try {
+    const result = await window.trace.openFile(f.file_path, f.start_line || undefined, id || undefined);
+    toast(result?.ok ? asString(result.note) || "Opened with the system handler. Line navigation depends on the editor."
+      : asString(result?.error) || "Could not open this file.");
+  } catch { toast("Could not open this file."); }
 }
 
-function followUpBox(parentId: string): void {
-  const section = el("section", "follow-up");
-  section.appendChild(el("h2", "", "Keep exploring"));
-  section.appendChild(el("p", "muted", "Ask Trace about this diagnosis or a possible fix."));
+function findingCard(f: RendererFinding, id: string): HTMLElement {
+  const card = el("article", "finding");
+  card.dataset.finding = f.verified ? "verified" : "hypothesis";
+  const title = el("div", "finding-title");
+  title.append(el("h3", "", f.title || "Finding"));
+  if (f.severity) title.append(el("span", "severity sev-" + f.severity, f.severity));
+  card.append(title);
+  const location = locationLabel(f);
+  if (f.file_path) {
+    const link = button("source-link", location);
+    link.prepend(Studio.icon("file"));
+    link.append(Studio.icon("out"));
+    link.title = f.start_line ? "Open at line " + f.start_line : "Open file";
+    link.onclick = () => void openAt(f, id);
+    card.append(link);
+  }
+  card.append(info(f.verified ? "Verified against source files." : "Unverified hypothesis. The location could not be confirmed.",
+    f.verified ? "ok" : "warn"));
+  if (f.explanation) card.append(el("p", "copy", f.explanation));
+  if (f.code_excerpt) card.append(codeBox(location, f.code_excerpt, "source", location + "\n" + f.code_excerpt));
+  else if (f.verified) card.append(info("Excerpt unavailable."));
+  if (f.evidence) card.append(codeBox("Evidence", f.evidence, "raw", "Evidence — " + location + "\n" + f.evidence));
+  if (f.git_context) card.append(el("p", "git-context", f.git_context));
+  return card;
+}
+
+function updateTrail(status?: RendererStatus): void {
+  const project = status?.report?.project_root;
+  trail.replaceChildren();
+  if (project) {
+    const name = el("span", "project", project.split(/[\\/]/).filter(Boolean).pop() || project);
+    name.title = project;
+    trail.append(Studio.icon("folder"), name, el("span", "divider", "/"));
+  }
+  trail.append(el("span", "", status ? modeTitle(status.investigation_type) : "Investigations"));
+  if (status?.investigation_id) {
+    const id = el("span", "report-id", status.investigation_id);
+    id.title = status.investigation_id;
+    trail.append(id);
+  }
+}
+function resetDocument(status?: RendererStatus): void {
+  byId("message").hidden = true;
+  const previous = active;
+  if (previous?.investigation_id) {
+    const draft = follow.querySelector("textarea")?.value;
+    if (draft) drafts.set(previous.investigation_id, draft);
+    else drafts.delete(previous.investigation_id);
+  }
+  active = status || null;
+  activeTab = "answer";
+  archive.select(status?.investigation_id || "");
+  updateTrail(status);
+  saveButton.disabled = !status || status.status === "running";
+  saveButton.querySelector("span")!.textContent = "Save report";
+  tabStrip.replaceChildren();
+  reportHost.replaceChildren();
+  follow.replaceChildren();
+  document.title = "Trace — " + (status?.report?.summary ? shortText(status.report.summary, 100) : "Investigations");
+}
+function placeholder(heading: string, message: string, kind: "error" | "running" | "empty" | "cancelled"): HTMLElement {
+  const state = el("section", "state " + kind);
+  state.dataset.section = "banner";
+  state.setAttribute("role", kind === "error" ? "alert" : "status");
+  state.append(Studio.signal(), el("h1", "", heading), el("p", "copy", message));
+  const actions = el("div", "state-actions");
+  if (kind !== "running") {
+    const start = button("primary", "New investigation");
+    start.prepend(Studio.icon("plus"));
+    start.onclick = () => window.trace.showComposer();
+    const history = button("secondary", "Search history");
+    history.prepend(Studio.icon("search"));
+    history.onclick = archive.search;
+    actions.append(start, history);
+  }
+  state.append(actions);
+  reportHost.append(state);
+  return state;
+}
+function empty(): void {
+  resetDocument();
+  placeholder("What should we investigate?", "Describe a bug, ask about a piece of code, or review a project.", "empty");
+}
+
+const phaseNames: Record<string, string> = {
+  receive: "Starting the investigation", screenshot: "Checking screen context", context: "Reading local context",
+  project_root: "Finding the project", error_extract: "Reading the error", read_files: "Reading source files",
+  diagnostics: "Running diagnostics", model_analysis: "Analyzing the evidence",
+  validate: "Checking source references", report: "Writing the report",
+};
+function running(status: RendererStatus): void {
+  if (active?.status !== "running" || status.investigation_id !== active.investigation_id) {
+    resetDocument(status);
+    const state = placeholder("Investigating…", "", "running");
+    const progress = document.createElement("progress");
+    progress.max = 1;
+    progress.setAttribute("aria-label", "Investigation progress");
+    state.querySelector("p")!.after(progress);
+    const cancel = button("secondary", "Cancel investigation");
+    cancel.onclick = async () => {
+      cancel.disabled = true;
+      cancel.textContent = "Stopping…";
+      const result = await window.trace.cancel().catch(() => null);
+      if (!result?.ok) {
+        cancel.disabled = false;
+        cancel.textContent = "Cancel investigation";
+        if (cancel.isConnected) toast("Could not cancel this investigation.");
+      }
+    };
+    state.querySelector(".state-actions")!.append(cancel);
+  }
+  active = status;
+  const message = reportHost.querySelector("p")!;
+  const phase = phaseNames[status.stage] || "Waiting for the agent";
+  if (message.textContent !== phase) message.textContent = phase;
+  reportHost.querySelector("progress")!.value = Math.min(1, Math.max(0, status.progress || 0));
+}
+
+function followUp(id: string): void {
+  if (!id) return;
   const row = el("div", "follow-row");
   const input = el("textarea", "follow-input") as HTMLTextAreaElement;
-  input.rows = 2;
+  input.rows = 1;
   input.maxLength = 8000;
-  input.placeholder = "What should we check next?";
-  input.setAttribute("aria-label", "Follow-up question for this diagnosis");
-  const send = el("button", "follow-send", "Ask") as HTMLButtonElement;
-  const note = el("p", "follow-note", "");
-  note.setAttribute("aria-live", "polite");
-  const submit = async (): Promise<void> => {
+  input.placeholder = "Ask a follow-up about this report…";
+  input.setAttribute("aria-label", "Follow-up question for this investigation");
+  input.value = drafts.get(id) || "";
+  const send = button("follow-send primary");
+  send.append(Studio.icon("up"));
+  send.setAttribute("aria-label", "Ask follow-up");
+  send.title = "Ask follow-up (Enter)";
+  const note = el("p", "follow-note");
+  note.setAttribute("role", "status");
+  const submit = async () => {
     const text = input.value.trim();
-    if (!text || followUpBusy) return;
-    followUpBusy = true;
-    input.disabled = true; send.disabled = true;
-    note.textContent = "Thinking about your question…";
-    note.className = "follow-note";
+    if (!text || send.disabled) { input.focus(); return; }
+    input.disabled = send.disabled = true;
+    note.textContent = "Sending…";
     try {
-      const result = await window.trace.followUp(parentId, text);
-      if (!result.ok) throw new Error(result.reason === "busy" ? "Trace is already working." : "Could not start the follow-up.");
+      const result = await window.trace.followUp(id, text);
+      if (!result.ok || !result.id) throw new Error(result.reason === "busy" ? "Another request is running." : "Could not start this follow-up.");
       input.value = "";
-      note.textContent = "Follow-up started. Your answer will appear here when ready.";
-    } catch (e) {
-      note.textContent = (e as Error).message;
-      note.className = "follow-note error";
-      input.disabled = false; send.disabled = false; followUpBusy = false;
+      drafts.delete(id);
+      note.textContent = "Follow-up started.";
+    } catch (error) {
+      note.textContent = (error as Error).message;
+      input.disabled = send.disabled = false;
+      input.focus();
     }
   };
-  send.addEventListener("click", () => void submit());
-  input.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void submit(); }
-  });
-  row.append(input, send); section.append(row, note); mount.appendChild(section);
+  send.onclick = () => void submit();
+  input.onkeydown = (event) => {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      void submit();
+    }
+  };
+  row.append(Studio.icon("chat"), input, send);
+  follow.append(row, note);
 }
 
-function h1(t: string): void {
-  const h = el("h1", "", t);
-  h.setAttribute("data-section", t);
-  mount.appendChild(h);
+function headline(parent: HTMLElement, text: string): void {
+  parent.append(el("h1", "", text));
 }
-
-function h2(t: string): void {
-  mount.appendChild(el("h2", "", t));
+function section(parent: HTMLElement, title: string): void {
+  parent.append(el("h2", "section-title", title));
 }
-
-function para(t: string, cls = ""): void {
-  mount.appendChild(el("p", cls, t || "(none)"));
-}
-
-function shortText(text: string, max = 280): string {
-  const clean = text.replace(/\s+/g, " ").trim();
-  if (clean.length <= max) return clean;
-  return `${clean.slice(0, max).replace(/\s+\S*$/, "")}…`;
-}
-
-function render(status: RendererStatus): void {
-  activeInvestigation = status.investigation_id || activeInvestigation;
-  if (status.status !== "running") followUpBusy = false;
-  root.innerHTML = "";
-  mount = root;
-  root.appendChild(appHeader(status));
-  root.appendChild(historyBar());
-  if (status.status === "cancelled") {
-    banner("Investigation cancelled — no results. Submit a new request when ready.", "info");
-    return;
+function meta(parent: HTMLElement, report: RendererReport, count: number): void {
+  const top = el("div", "meta");
+  const confidence = el("span", "confidence " + report.confidence,
+    report.confidence === "unknown" ? "Confidence unavailable" : report.confidence[0].toUpperCase() + report.confidence.slice(1) + " confidence");
+  confidence.title = report.confidence_rationale;
+  const bars = el("span", "bars");
+  bars.setAttribute("aria-hidden", "true");
+  bars.append(el("i", ""), el("i", ""), el("i", ""));
+  confidence.prepend(bars);
+  const n = el("span", "verified-count", count + (count === 1 ? " verified location" : " verified locations"));
+  n.prepend(Studio.icon("verified"));
+  top.append(confidence, n);
+  const when = reportDate(report.created_at);
+  if (when) {
+    const date = el("time", "", when.toLocaleString(undefined, {
+      day: "numeric", month: "short", year: "numeric", hour: "numeric", minute: "2-digit",
+    }));
+    date.title = when.toISOString();
+    top.append(date);
   }
-  if (status.status === "running") {
-    banner(`Investigation still running (stage: ${status.stage || "?"}). Results will appear when it finishes.`, "info");
-    skeleton();
-    return;
-  }
-  if (status.status === "error" || !status.report) {
-    banner(`Investigation failed: ${status.error?.message ?? "No report available for this investigation."}`, "error");
-    return;
-  }
-  const r = status.report;
-  const verified = r.findings.filter((f) => f.verified);
-  const hypo = r.findings.filter((f) => !f.verified);
-  const fix = r.recommended_fix;
+  parent.append(top);
+}
+
+function buildReport(status: RendererStatus): void {
+  const id = status.investigation_id;
+  const report = status.report!;
+  const explain = status.investigation_type === "explain";
+  const review = status.investigation_type === "review";
+  const verified = report.findings.filter((f) => f.verified);
+  const hypotheses = report.findings.filter((f) => !f.verified);
+  const patch = report.recommended_fix;
+  const raw = patch?.diff;
+  const controls = raw ? patchControls(status) : null;
   const tabs: [string, string][] = [["answer", "Answer"], ["code", "Code & Diff"], ["evidence", "Evidence"]];
-  if (!tabs.some(([id]) => id === activeTab)) activeTab = "answer";
   const panels: Record<string, HTMLElement> = {};
-  const pick = (id: string): void => {
-    activeTab = id;
-    for (const [tid] of tabs) {
-      const on = tid === id;
-      panels[tid].classList.toggle("active", on);
-      const btn = root.querySelector(`[data-tab="${tid}"]`);
-      if (btn) {
-        btn.classList.toggle("active", on);
-        // APG Tabs: aria-selected is a boolean attribute on every tab —
-        // explicit false rather than absent on inactive tabs.
-        btn.setAttribute("aria-selected", on ? "true" : "false");
-        (btn as HTMLElement).tabIndex = on ? 0 : -1;
-      }
+  const buttons: Record<string, HTMLButtonElement> = {};
+  const slots: Record<string, HTMLElement> = {};
+  const pick = (next: string, focus = false): void => {
+    const from = buttons[activeTab];
+    const to = buttons[next];
+    const previous = from?.getBoundingClientRect();
+    activeTab = next;
+    for (const [key] of tabs) {
+      const on = key === next;
+      panels[key].hidden = !on;
+      buttons[key].setAttribute("aria-selected", String(on));
+      buttons[key].tabIndex = on ? 0 : -1;
+    }
+    if (controls && slots[next]) slots[next].append(controls);
+    if (focus) to.focus();
+    if (!Studio.motion.matches && previous && from !== to) {
+      const line = to.querySelector(".tab-line")!;
+      const rect = to.getBoundingClientRect();
+      line.animate([{ transform: `translateX(${previous.left - rect.left}px) scaleX(${previous.width / rect.width})` },
+        { transform: "none" }], { duration: 245, easing: "cubic-bezier(.22,1,.36,1)" });
     }
   };
-  root.appendChild(tabbar(tabs, pick));
-
-  const isExplain = String(status.investigation_type || "debug") === "explain";
-  // --- Answer tab: the verdict up front ---
-  const answer = panelSection(activeTab === "answer", "answer");
-  panels.answer = answer; root.appendChild(answer); mount = answer;
-  h1("Quick answer");
-  mount.appendChild(el("p", `badge ${r.confidence}`, `confidence: ${r.confidence}`));
-  para(shortText(r.root_cause || r.summary || "Trace could not identify the cause."), "answer-lead");
-  if (verified.length) para(verified.map((f) => locationLabel(f)).join(" · "), "quick-location");
-  if (r.fix_applied && r.fix_applied.applied) {
-    para(`Fixed directly in: ${(r.fix_applied.applied_files || []).join(", ") || "the files"}. Backups kept (*.trace-bak).`);
+  for (const [key, label] of tabs) {
+    const b = button("tab", label);
+    b.id = "tab-" + key;
+    b.dataset.tab = key;
+    b.setAttribute("role", "tab");
+    b.setAttribute("aria-controls", "panel-" + key);
+    b.onclick = () => pick(key);
+    b.append(el("span", "tab-line"));
+    buttons[key] = b;
+    tabStrip.append(b);
+    const panel = el("section", "tabpanel");
+    panel.id = "panel-" + key;
+    panel.dataset.section = key;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", b.id);
+    panel.tabIndex = 0;
+    const page = el("div", "page");
+    panel.append(page);
+    panels[key] = panel;
+    reportHost.append(panel);
   }
-  if (!isExplain || fix?.description || fix?.diff) {
-    h1("Fix");
-    if (fix?.description) para(shortText(fix.description));
-    if (fix?.diff) {
-      mount.appendChild(copyBox(fixedLines(fix.diff)));
-      if (fix.diff_verified === false) mount.appendChild(el("p", "note warn", "Review these lines against the current file before applying."));
-      else mount.appendChild(applyBox(activeInvestigation, fix.diff_verified === true));
-    } else if (!isExplain) para("No fixed lines were proposed yet.", "muted");
+  tabStrip.onkeydown = (e) => {
+    const i = tabs.findIndex(([key]) => key === activeTab);
+    const dest: Record<string, number> = { Home: 0, End: 2, ArrowRight: (i + 1) % 3, ArrowLeft: (i + 2) % 3 };
+    if (Object.hasOwnProperty.call(dest, e.key)) {
+      e.preventDefault();
+      pick(tabs[dest[e.key]][0], true);
+    }
+  };
+  const answer = panels.answer.firstElementChild as HTMLElement;
+  const code = panels.code.firstElementChild as HTMLElement;
+  const evidence = panels.evidence.firstElementChild as HTMLElement;
+  const cards = new Map<RendererFinding, HTMLElement>();
+  function jump(key: string, target?: HTMLElement): void {
+    pick(key, true);
+    if (target) {
+      target.tabIndex = -1;
+      target.focus({ preventScroll: true });
+      target.scrollIntoView({ block: "start" });
+    } else panels[key].scrollTop = 0;
   }
-  if (activeInvestigation) followUpBox(activeInvestigation);
-
-  // --- Code & Diff tab: full investigation depth ---
-  const code = panelSection(activeTab === "code", "code");
-  panels.code = code; root.appendChild(code); mount = code;
-  h1(isExplain ? "Overview" : "Diagnosis");
-  para(r.summary || "No summary provided.");
-  h2(isExplain ? "What this code does" : "Most likely root cause");
-  para(r.root_cause || "Unknown.");
-  if (r.confidence_rationale) { h2("Why — evidence"); para(r.confidence_rationale); }
-  h1("Exact source locations");
-  if (verified.length) verified.forEach((f) => mount.appendChild(findingCard(f)));
-  else para("No verified source locations. The evidence was not sufficient to pin the bug to a file and line.", "muted");
-  if (hypo.length) { h2("Unverified hypotheses — not confirmed"); hypo.forEach((f) => mount.appendChild(findingCard(f))); }
-  if (!isExplain || fix?.description || fix?.diff) {
-    h1("Proposed solution");
-    if (fix?.description) para(fix.description);
-    else if (!isExplain) para("No fix proposed — the evidence does not support one yet.", "muted");
+  function showPatch(page: HTMLElement, key: string, content: HTMLElement): void {
+    const slot = el("div", "patch-slot");
+    slots[key] = slot;
+    page.append(content, slot);
   }
-  if (fix?.diff) {
-    h2(fix.diff_verified ? "Proposed patch (verified — safe to apply)" : "Proposed patch (unverified — review only)");
-    // The unified diff is self-contained provenance (paths + hunks), so its
-    // Copy button can hand over the raw text untouched.
-    const rawDiff: string = fix.diff;
-    mount.appendChild(factBox(
-      fix.diff_verified ? "Full diff (verified)" : "Full diff (unverified)",
-      diffBlock(rawDiff), () => rawDiff));
-    mount.appendChild(applyBox(activeInvestigation, fix.diff_verified === true));
+
+  meta(answer, report, verified.length);
+  if (report.follow_up_of) {
+    const parent = button("parent-link", "View original investigation");
+    parent.prepend(Studio.icon("back"));
+    parent.onclick = () => void archive.open(report.follow_up_of!);
+    answer.append(parent);
   }
-  if (fix?.rationale) para(fix.rationale);
-  if (r.alternative_hypotheses?.length) { h2("Alternative hypotheses"); mount.appendChild(bulletList(r.alternative_hypotheses)); }
+  const summary = report.summary.trim();
+  const title = summary && summary.length <= 128 && !summary.includes("\n")
+    ? summary : explain ? "Code overview" : review ? "Review findings" : "Diagnosis";
+  headline(answer, title);
+  if (summary && title !== summary) answer.append(el("p", "lead", summary));
+  if (report.root_cause && report.root_cause.trim() !== summary) answer.append(el("p", "lead", report.root_cause));
+  else if (!summary) answer.append(info("No diagnosis was provided."));
+  if (verified.length) {
+    const links = el("div", "source-links");
+    for (const f of verified.slice(0, 3)) {
+      const b = button("source-link", locationLabel(f));
+      b.prepend(Studio.icon("file"));
+      b.append(Studio.icon("arrow"));
+      b.title = "Show this location in Code & Diff";
+      b.onclick = () => jump("code", cards.get(f));
+      links.append(b);
+    }
+    if (verified.length > 3) {
+      const more = button("source-link", "+" + (verified.length - 3) + " more");
+      more.onclick = () => jump("code", cards.get(verified[3]));
+      links.append(more);
+    }
+    answer.append(links);
+  }
+  if (report.warnings.length || report.needs_more_info.length) {
+    const warning = button("needs-attention", shortText(report.warnings[0] || report.needs_more_info[0], 145));
+    warning.prepend(Studio.icon("warn"));
+    warning.append(Studio.icon("arrow"));
+    warning.title = "See warnings and missing information";
+    warning.onclick = () => jump("evidence");
+    answer.append(warning);
+  }
 
-  // --- Evidence tab: everything behind the verdict ---
-  const ev = panelSection(activeTab === "evidence", "evidence");
-  panels.evidence = ev; root.appendChild(ev); mount = ev;
-  h1("Investigation evidence");
-  if (r.evidence_summary) para(r.evidence_summary);
-  else para("No evidence summary was recorded.", "muted");
-  if (r.needs_more_info?.length) { h2("Missing information"); mount.appendChild(bulletList(r.needs_more_info)); }
-  if (r.warnings?.length) { h2("Warnings"); mount.appendChild(bulletList(r.warnings, "warn-item")); }
+  if (patch?.description || raw) {
+    const titleRow = el("div", "solution-title");
+    titleRow.append(el("h2", "", report.fix_applied?.applied ? "Applied fix" : "Recommended fix"));
+    if (raw) {
+      const full = button("full-diff", "View full diff");
+      full.append(Studio.icon("arrow"));
+      full.onclick = () => jump("code");
+      titleRow.append(full);
+    }
+    answer.append(titleRow);
+    if (patch?.description) answer.append(el("p", "copy", patch.description));
+    if (raw) {
+      const additions = raw.split("\n").filter((line) => line.startsWith("+") && !line.startsWith("+++ "))
+        .map((line) => line.slice(1)).join("\n");
+      showPatch(answer, "answer", additions.trim() ? codeBox("Added lines", additions) : codeBox("Proposed changes", raw, "diff"));
+    }
+  } else if (!explain && !review) {
+    section(answer, "Next step");
+    answer.append(info("No patch was proposed. Check the evidence or ask a follow-up."));
+  }
+  if (review && report.findings.length) {
+    section(answer, "Findings");
+    for (const finding of report.findings) {
+      const link = button("review-link", finding.title || locationLabel(finding));
+      if (finding.severity) link.prepend(el("span", "severity sev-" + finding.severity, finding.severity));
+      link.append(Studio.icon("arrow"));
+      link.onclick = () => jump("code", cards.get(finding));
+      answer.append(link);
+    }
+  }
 
-  mount = root;
+  if (raw) {
+    headline(code, report.fix_applied?.applied ? "Applied patch" : "Proposed patch");
+    if (patch?.description) code.append(el("p", "copy", patch.description));
+    showPatch(code, "code", codeBox(patch?.diff_verified ? "Verified diff" : "Unverified diff", raw, "diff"));
+    if (patch?.rationale) code.append(el("p", "copy", patch.rationale));
+  }
+  if (raw) section(code, "Source locations");
+  else headline(code, "Source locations");
+  if (!verified.length) code.append(info("No source location could be verified on disk."));
+  for (const finding of [...verified, ...hypotheses]) {
+    if (finding === hypotheses[0]) section(code, "Unverified hypotheses");
+    const card = findingCard(finding, id);
+    cards.set(finding, card);
+    code.append(card);
+  }
+
+  headline(evidence, "Investigation evidence");
+  if (report.evidence_summary) evidence.append(el("p", "lead", report.evidence_summary));
+  else evidence.append(info("No evidence summary was recorded."));
+  const warnings = Array.from(new Set([...report.warnings, ...(report.fix_applied?.warnings || [])]));
+  if (warnings.length) { section(evidence, "Warnings"); for (const text of warnings) evidence.append(info(text, "warn")); }
+  if (report.needs_more_info.length) { section(evidence, "Missing information"); evidence.append(bulletList(report.needs_more_info)); }
+  if (report.confidence_rationale) { section(evidence, "Confidence"); evidence.append(el("p", "copy", report.confidence_rationale)); }
+  if (report.alternative_hypotheses.length) { section(evidence, "Alternative hypotheses"); evidence.append(bulletList(report.alternative_hypotheses)); }
+  section(evidence, "Report details");
+  const details = el("dl", "details");
+  for (const [label, value] of [["ID", id], ["Project", report.project_root],
+    ["Created", reportDate(report.created_at)?.toLocaleString()], ["Mode", modeTitle(status.investigation_type)],
+    ["Backup files", report.fix_applied?.backup_paths.join("\n")]]) {
+    if (value) details.append(el("dt", "", label), el("dd", "mono", value));
+  }
+  evidence.append(details);
+
+  pick("answer");
+  followUp(id);
 }
 
-window.trace.onReport((status) => {
+
+saveButton.onclick = async () => {
+  if (!active || saveButton.disabled) return;
+  const target = active;
+  saveButton.disabled = true;
   try {
-    render(normalizeStatus(status));
-  } catch (e) {
-    // A render failure must not blank the workspace: keep the header and
-    // history bar, and degrade to an honest banner instead of an empty page.
-    root.innerHTML = "";
-    mount = root;
-    try {
-      root.appendChild(appHeader(normalizeStatus(status)));
-      root.appendChild(historyBar());
-    } catch {
-      /* even chrome failed; the banner still shows */
-    }
-    banner(`Could not display results: ${(e as Error).message}`, "error");
+    const res = await window.trace.saveReport(target);
+    if (res.ok) toast("Markdown report saved.");
+    else if (res.reason !== "canceled") toast(res.error || "Could not save the report.");
+  } catch { toast("Could not save the report."); }
+  finally { if (active === target) saveButton.disabled = false; }
+};
+byId("theme").onclick = Studio.switchTheme;
+document.addEventListener("keydown", (event) => {
+  if ((!event.ctrlKey && !event.metaKey) || event.isComposing) return;
+  if (event.key.toLowerCase() === "s") { event.preventDefault(); saveButton.click(); }
+  if (["1", "2", "3"].includes(event.key)) {
+    const b = tabStrip.querySelectorAll<HTMLButtonElement>("button")[Number(event.key) - 1];
+    if (b) { event.preventDefault(); b.click(); b.focus(); }
   }
 });
-
+let loaded = false;
+function refreshArchive(): void {
+  if (document.hidden || loaded) return;
+  loaded = true;
+  void archive.refresh();
+}
+document.addEventListener("visibilitychange", refreshArchive);
+empty();
+refreshArchive();
+window.trace.onReport((raw) => {
+  try {
+    const status = normalizeStatus(raw);
+    if (status.status === "running") { running(status); return; }
+    if (status.investigation_id && active?.investigation_id === status.investigation_id &&
+      status.status === active.status && status.report?.created_at === active.report?.created_at) return;
+    if (status.report && applied.has(status.investigation_id)) {
+      status.report.fix_applied = applied.get(status.investigation_id);
+    }
+    const fromRun = active?.status === "running";
+    const known = Array.from(document.querySelectorAll<HTMLElement>(".history-item"))
+      .some((item) => item.dataset.id === status.investigation_id);
+    resetDocument(status);
+    if (fromRun || !known) {
+      loaded = false;
+      refreshArchive();
+    }
+    if (status.status === "cancelled") {
+      placeholder("Investigation cancelled", "Trace stopped before a report was ready.", "cancelled");
+    } else if (status.status === "error" || !status.report) {
+      const message = [status.error?.message, status.error?.hint].filter(Boolean).join(" ");
+      placeholder("Investigation failed", message || "No report was returned for this request.", "error");
+    } else buildReport(status);
+  } catch (error) {
+    resetDocument();
+    placeholder("Could not display this report", (error as Error).message, "error");
+  }
+});
 (window as unknown as { __resultsBooted: boolean }).__resultsBooted = true;

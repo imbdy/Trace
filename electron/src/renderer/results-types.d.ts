@@ -19,6 +19,8 @@ interface RendererFixApplied {
   warnings: string[]; dry_run: boolean;
 }
 interface RendererReport {
+  project_root?: string;
+  follow_up_of?: string;
   summary: string; root_cause: string; confidence: string;
   confidence_rationale: string; findings: RendererFinding[];
   recommended_fix?: RendererFix | null;
@@ -50,6 +52,8 @@ interface TraceWindowBridge {
   showHistory: (id: string) => Promise<{ ok: boolean; reason?: string }>;
   deleteHistory: (id: string) => Promise<{ ok: boolean; reason?: string; error?: string }>;
   clearHistory: () => Promise<{ ok: boolean; removed?: number; reason?: string; error?: string }>;
+  showComposer: () => void;
+  cancel: () => Promise<{ ok: boolean }>;
   onReport: (cb: (status: unknown) => void) => void;
 }
 interface Window { trace: TraceWindowBridge }
