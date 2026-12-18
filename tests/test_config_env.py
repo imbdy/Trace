@@ -15,21 +15,12 @@ from trace_backend.schemas import InvestigationRequest
 
 class TestConfigEnv(unittest.TestCase):
     def setUp(self):
-        # Make sure repo-level config knobs never leak between tests.
-        self._saved = {
-            k: os.environ.get(k) for k in
-            ("TRACE_MAX_ITERATIONS", "OLLAMA_HOST", "TRACE_MODEL",
-             "TRACE_HISTORY", "TRACE_ALLOW_TESTS", "TRACE_ALLOW_FILE_EDITS",
-             "TRACE_BIND_PORT", "TRACE_HISTORY_MAX", "TRACE_CONNECT_TIMEOUT_S",
-             "TRACE_READ_TIMEOUT_S")
-        }
-
-    def tearDown(self):
-        for k, v in self._saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        # patch.dict restores by clearing and repopulating the mapping. On
+        # Windows, restoring an empty value that way can silently *delete* an
+        # inherited variable for native child processes, including Git.
+        patcher = mock.patch.object(os, "environ", os.environ.copy())
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_max_iterations_parsed_and_redacted(self):
         with mock.patch.dict(os.environ, {"TRACE_MAX_ITERATIONS": "37"}):

@@ -42,6 +42,10 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: electron/package-lock.json
+      - name: Set up Python for desktop integration
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - name: Install dependencies
         working-directory: electron
         run: npm ci
@@ -51,3 +55,7 @@ jobs:
       - name: Build Electron renderer and main process
         working-directory: electron
         run: npm run build
+      - name: Run desktop and agent smoke test with a local fixture
+        working-directory: electron
+        timeout-minutes: 3
+        run: npm run test:desktop

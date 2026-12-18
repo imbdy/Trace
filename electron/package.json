@@ -15,6 +15,7 @@
     "dist:linux": "npm run build && electron-builder --linux AppImage deb",
     "start": "electron .",
     "smoke": "electron . --smoke",
+    "test:desktop": "node scripts/agent-smoke.js",
     "test": "node --test test/placement.test.js test/settings.test.js test/report-export.test.js"
   },
   "devDependencies": {

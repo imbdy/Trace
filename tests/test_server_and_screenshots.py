@@ -191,7 +191,9 @@ class TestOpenFileEditor(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.file = Path(self.tmp.name) / "app.py"
+        # Windows runners can expose an 8.3 TEMP alias. The editor receives
+        # the resolved long path after project confinement checks.
+        self.file = Path(self.tmp.name).resolve() / "app.py"
         self.file.write_text("x = 1\n", encoding="utf-8")
         self._env_patcher = mock.patch.dict(os.environ, {}, clear=False)
         self._env_patcher.start()
@@ -253,9 +255,11 @@ class TestOpenFileEditor(unittest.TestCase):
         self.assertEqual(argv[-1], str(self.file))
 
     def test_fallback_never_claims_a_line_jump(self):
-        with mock.patch("trace_backend.server.shutil.which",
-                        self._which({})):
+        with mock.patch("trace_backend.server.shutil.which", self._which({})), \
+             mock.patch("trace_backend.server.os.startfile", create=True) as start:
             res = open_file_in_editor(str(self.file), 5)
+        if os.name == "nt":
+            start.assert_called_once_with(str(self.file))
         self.assertTrue(res["ok"])
         self.assertNotIn("editor", res)
         self.assertIn("OS default handler", res["note"])
