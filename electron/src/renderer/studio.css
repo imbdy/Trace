@@ -13,7 +13,9 @@
 }
 :root {
   color-scheme: light;
-  --sans: Archivo, "Segoe UI", sans-serif;
+  /* Keep the brand lettering out of forms and long reports. Native UI
+     fonts also supply fallback glyphs for non-Latin code and file names. */
+  --sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
   --mono: "JetBrains Mono", Consolas, monospace;
   --paper: #fafaf8;
   --sheet: #fff;
@@ -59,7 +61,7 @@ body {
   margin: 0;
   color: var(--ink);
   background: var(--paper);
-  font: 450 14px/1.5 var(--sans);
+  font: 400 14px/1.5 var(--sans);
   font-kerning: normal;
   -webkit-font-smoothing: antialiased;
   overflow-wrap: anywhere;
@@ -82,7 +84,7 @@ body {
   align-items: center;
   justify-content: center;
   gap: 7px;
-  font-weight: 630;
+  font-weight: 600;
   line-height: 1.2;
   user-select: none;
   transition: background-color var(--quick), color var(--quick), border-color var(--quick),
@@ -112,7 +114,7 @@ button:active:enabled { transform: translateY(1px); transition-duration: 70ms; }
   display: inline-block;
   flex: none;
   color: #fff;
-  font: 900 24px/.96 var(--sans);
+  font: 900 24px/.96 Archivo, var(--sans);
   font-variation-settings: "wdth" 116;
   letter-spacing: -.075em;
   transform: skewX(-13deg);

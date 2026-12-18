@@ -23,6 +23,8 @@ export interface TraceBridge {
   applyFix: (id: string, dryRun?: boolean) => Promise<Record<string, unknown>>;
   showComposer: () => void;
   onCompose: (cb: () => void) => void;
+  onReading: (cb: () => void) => void;
+  onForget: (cb: (id: string) => void) => void;
   showResults: () => Promise<{ ok: boolean }>;
   current: () => Promise<{ id: string | null }>;
   history: (query?: string, limit?: number) => Promise<Record<string, unknown>[] | null>;
@@ -52,6 +54,8 @@ const api: TraceBridge = {
   applyFix: (id, dryRun) => ipcRenderer.invoke("trace:apply-fix", id, !!dryRun),
   showComposer: () => ipcRenderer.send("trace:compose"),
   onCompose: (cb) => ipcRenderer.on("trace:compose", () => cb()),
+  onReading: (cb) => ipcRenderer.on("trace:reading", () => cb()),
+  onForget: (cb) => ipcRenderer.on("trace:forget", (_e, id: string) => cb(id)),
   showResults: () => ipcRenderer.invoke("trace:show-results"),
   current: () => ipcRenderer.invoke("trace:current"),
   history: (query, limit) => ipcRenderer.invoke("trace:history", query ?? "", typeof limit === "number" ? limit : undefined),

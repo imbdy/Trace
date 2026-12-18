@@ -60,6 +60,9 @@
   }
   function syncStatus() {
     const compact = view === 'compact';
+    const followUp = window.TraceDriver?.state().last;
+    quick.placeholder = followUp ? 'Ask a follow-up…' : 'Quick question…';
+    quick.title = followUp ? 'Ask about the last investigation' : 'Start a read-only explanation';
     const showQuick = compact && !busy && (!status.tone || document.activeElement === quick);
     $('talk-row').hidden = !showQuick;
     $('leaf-sub').hidden = showQuick;
@@ -73,6 +76,7 @@
   function say(mood, title, sub, tone = '') {
     clearTimeout(settle);
     clearTimeout(noteTimer);
+    $('ask-help').textContent = '';
     status = { title, sub, tone };
     face.setState(mood);
     syncStatus();
@@ -253,6 +257,17 @@
     compose();
   });
   bridge?.onCompose?.(compose);
+  bridge?.onReading?.(() => {
+    if (view === 'workspace' && !$('live').hidden && !busy) api.collapse();
+  });
+  bridge?.onForget?.((id) => {
+    const driver = window.TraceDriver;
+    if (!id || driver.state().last === id) driver.resetContext();
+    if (!busy && (!id || window.TracePanel.invId() === id)) {
+      window.TracePanel.reset();
+      api.idle();
+    }
+  });
   window.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
     if ((e.ctrlKey || e.metaKey) && e.key === '0') {

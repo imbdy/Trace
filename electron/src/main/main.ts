@@ -219,8 +219,7 @@ function createCharacter(): BrowserWindow {
     } catch {
       /* ignore */
     }
-    if (SMOKE) win.showInactive();
-    else win.show();
+    win.showInactive();
   });
   win.setMenu(null);
   return win;
@@ -254,6 +253,9 @@ function createResults(): BrowserWindow {
     },
   });
   win.setMenu(null);
+  win.on("focus", () => {
+    if (charWin && !charWin.isDestroyed()) charWin.webContents.send("trace:reading");
+  });
   win.on("closed", () => { if (resultsWin === win) resultsWin = null; });
   // The first request may have created this window. Send only the most recent
   // selection once the sandboxed listener exists, even after a reload.
@@ -295,6 +297,15 @@ function showResults(status?: InvestigationStatus, manual = true): boolean {
     resultsWin.showInactive(); // automatic completions leave editor focus alone
   }
   return true;
+}
+
+function forgetReport(id?: string): void {
+  // An in-flight history fetch must not resurrect an entry that the user
+  // just removed. A live investigation is never part of "Clear all".
+  selection++;
+  if (lastStatus?.status !== "running" && (!id || lastStatus?.investigation_id === id)) lastStatus = null;
+  if (displayed?.status !== "running" && (!id || displayed?.investigation_id === id)) displayed = null;
+  charWin?.webContents.send("trace:forget", id || "");
 }
 
 function notifyDone(title: string, body: string): void {
@@ -488,7 +499,8 @@ async function runInvestigation(text: string, opts: Record<string, unknown>, fol
   // Reserve the single-run slot synchronously so two overlapping IPC submits
   // cannot both pass the guard above; the real id replaces "" on start.
   run = { id: "", abort };
-  const autoFix = !followUpOf && (opts.autoFix === true || (opts as { auto_fix?: boolean }).auto_fix === true);
+  const autoFix = !followUpOf && (!opts.investigation_type || opts.investigation_type === "debug")
+    && (opts.autoFix === true || (opts as { auto_fix?: boolean }).auto_fix === true);
   const investigationType =
     opts.investigation_type === "explain" ? "explain"
       : opts.investigation_type === "review" ? "review" : "debug";
@@ -816,12 +828,16 @@ function setupIpc(): void {
     if (typeof id !== "string" || !id.trim()) return { ok: false as const, reason: "missing_id" };
     try {
       await api.deleteHistory(id.trim());
+      forgetReport(id.trim());
       return { ok: true as const };
     } catch (e) {
       const err = e as ApiError;
       // "not_found" is honest: the entry is already gone, so the UI can just
       // refresh; anything else carries the reason back to the user.
-      if (err.code === "not_found") return { ok: true as const, already_gone: true };
+      if (err.code === "not_found") {
+        forgetReport(id.trim());
+        return { ok: true as const, already_gone: true };
+      }
       return { ok: false as const, reason: err.code || "delete_failed", error: err.message };
     }
   });
@@ -829,6 +845,7 @@ function setupIpc(): void {
   ipcMain.handle("trace:clear-history", async () => {
     try {
       const out = await api.clearHistory();
+      forgetReport();
       return { ok: true as const, removed: Number(out.removed) || 0 };
     } catch (e) {
       const err = e as ApiError;
@@ -850,7 +867,15 @@ function setupIpc(): void {
   ipcMain.handle("trace:apply-fix", async (_e, id: string, dryRun?: boolean) => {
     if (typeof id !== "string" || !id.trim()) return { ok: false, error: "missing id" };
     try {
-      return await api.applyFix(id.trim(), !!dryRun);
+      const result = await api.applyFix(id.trim(), !!dryRun);
+      if (!dryRun && result.applied === true) {
+        for (const snapshot of [lastStatus, displayed]) {
+          if (snapshot?.investigation_id === id.trim() && snapshot.report) {
+            snapshot.report.fix_applied = result as unknown as NonNullable<typeof snapshot.report.fix_applied>;
+          }
+        }
+      }
+      return result;
     } catch (e) {
       const err = e as ApiError;
       return { ok: false, error: err.message, code: (err as ApiError).code };
@@ -1111,8 +1136,14 @@ app.on("window-all-closed", (...args: unknown[]) => {
 
 app.on("before-quit", () => {
   try {
+    // The companion rejects accidental system closes while in use, but
+    // must allow an explicit tray Quit or updater restart to close it.
+    charWin?.setClosable(true);
     if (run) run.abort.abort();
-    if (updateReady) autoUpdater.quitAndInstall();
+    if (updateReady) {
+      updateReady = false;
+      autoUpdater.quitAndInstall();
+    }
   } catch {
     /* ignore */
   }
