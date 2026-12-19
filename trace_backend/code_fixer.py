@@ -27,6 +27,7 @@ the server, or any UI code.
 from __future__ import annotations
 
 import os
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -83,17 +84,40 @@ def _read_text(path: Path) -> tuple[list[str], bool, str, str]:
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
-    """Write ``data`` through a sibling temp file and atomic replace."""
-    tmp = path.parent / (path.name + ".trace-tmp")
+    """Write ``data`` through a uniquely created sibling temp file."""
     try:
-        tmp.write_bytes(data)
+        existing_mode = os.stat(path).st_mode & 0o7777
+    except OSError:
+        existing_mode = None
+    fd = -1
+    tmp: Path | None = None
+    replaced = False
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".trace-tmp",
+            dir=str(path.parent))
+        tmp = Path(tmp_name)
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp, existing_mode)
+            except OSError:
+                pass
         os.replace(tmp, path)
+        replaced = True
     finally:
-        try:
-            if tmp.exists():
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None and not replaced:
+            try:
                 tmp.unlink()
-        except OSError:
-            pass
+            except OSError:
+                pass
 
 
 def _restore_backup_state(bak: Path, had_bak: bool, prev_bak: bytes | None,
@@ -353,34 +377,43 @@ def apply_unified_diff(
             res.skipped.append(rel)
 
     if not overall_ok and rollback:
-        failed_rollbacks = 0
+        failed_rollbacks: list[str] = []
         for item in reversed(rollback):
+            rel = item["rel"]
+            restored = False
             try:
                 if item["original"] is None:
                     if item["path"].exists():
                         item["path"].unlink()
                 else:
                     _atomic_write_bytes(item["path"], item["original"])
+                restored = True
             except OSError:
-                failed_rollbacks += 1
-            if item["backup"] is not None:
-                _restore_backup_state(
-                    item["backup"], item["had_bak"], item["prev_bak"],
-                    item["bak1"], item["had_bak1"])
-        res.applied_files.clear()
-        res.backup_paths.clear()
+                failed_rollbacks.append(rel)
+            if restored:
+                if item["backup"] is not None:
+                    _restore_backup_state(
+                        item["backup"], item["had_bak"], item["prev_bak"],
+                        item["bak1"], item["had_bak1"])
+                if rel in res.applied_files:
+                    res.applied_files.remove(rel)
+                if item["backup"] is not None:
+                    bak_str = str(item["backup"])
+                    if bak_str in res.backup_paths:
+                        res.backup_paths.remove(bak_str)
         if failed_rollbacks:
             res.warnings.append(
-                f"Rollback incomplete for {failed_rollbacks} file(s); "
-                "inspect the project tree before retrying.")
+                "Rollback incomplete for "
+                f"{len(failed_rollbacks)} file(s) "
+                f"({', '.join(failed_rollbacks)}); files listed in "
+                "applied_files may remain modified and recovery backups "
+                "were preserved where available.")
         else:
             res.warnings.append(
                 f"Rolled back {len(rollback)} file(s) after a later patch failure.")
 
     res.ok = overall_ok and not res.skipped and bool(res.applied_files)
-    res.applied = bool(res.applied_files) and not res.dry_run
-    if res.dry_run:
-        res.applied = False
+    res.applied = res.ok and not res.dry_run
     return res
 
 

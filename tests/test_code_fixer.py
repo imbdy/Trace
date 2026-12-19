@@ -100,6 +100,79 @@ class TestApplyDiff(unittest.TestCase):
         self.assertFalse((root / "other.py.trace-bak").exists())
         self.assertTrue(any("Rolled back" in w for w in res.warnings))
 
+    def test_incomplete_rollback_preserves_backup_and_reports_modified_file(self):
+        from unittest import mock
+        from trace_backend import code_fixer as fixer_mod
+
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        (root / "other.py").write_text("value = 1\n", encoding="utf-8")
+        first_before = (root / "app.py").read_bytes()
+        second_before = (root / "other.py").read_bytes()
+        diff = (GOOD_DIFF
+                + "--- a/other.py\n+++ b/other.py\n@@ -1,1 +1,1 @@\n"
+                  "-value = 1\n+value = 2\n")
+        real = fixer_mod._atomic_write_bytes
+        calls: list[Path] = []
+
+        def flaky(path, data):
+            calls.append(path)
+            if len(calls) in (4, 5):  # other.py target write, then app.py rollback
+                raise OSError("disk full")
+            return real(path, data)
+
+        with mock.patch.object(fixer_mod, "_atomic_write_bytes",
+                               side_effect=flaky):
+            res = apply_unified_diff(root, diff)
+        expected_backup = root.resolve() / "app.py.trace-bak"
+        self.assertFalse(res.ok)
+        self.assertFalse(res.applied)
+        self.assertEqual(res.applied_files, ["app.py"])
+        self.assertEqual(res.backup_paths, [str(expected_backup)])
+        self.assertTrue(expected_backup.is_file(),
+                        "failed rollback must preserve its recovery backup")
+        self.assertEqual(expected_backup.read_bytes(), first_before)
+        self.assertNotEqual((root / "app.py").read_bytes(), first_before,
+                            "failed rollback leaves app.py modified")
+        self.assertEqual((root / "other.py").read_bytes(), second_before)
+        self.assertFalse((root / "other.py.trace-bak").exists())
+        self.assertTrue(any("Rollback incomplete" in w and "app.py" in w
+                            for w in res.warnings))
+
+    def test_atomic_write_does_not_touch_unrelated_trace_tmp(self):
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        sentinel = root / "app.py.trace-tmp"
+        sentinel.write_bytes(b"unrelated file\n")
+        res = apply_unified_diff(root, GOOD_DIFF)
+        self.assertTrue(res.applied)
+        self.assertTrue(sentinel.is_file(),
+                        "unrelated predictable trace-tmp must survive")
+        self.assertEqual(sentinel.read_bytes(), b"unrelated file\n")
+        leftovers = sorted(p.name for p in root.iterdir()
+                           if p.name.endswith(".trace-tmp"))
+        self.assertEqual(leftovers, ["app.py.trace-tmp"])
+
+    def test_atomic_write_failure_cleans_only_its_own_temp_file(self):
+        from unittest import mock
+        from trace_backend import code_fixer as fixer_mod
+
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        sentinel = root / "app.py.trace-tmp"
+        sentinel.write_bytes(b"unrelated file\n")
+        target = root / "app.py"
+        before = target.read_bytes()
+        with mock.patch.object(fixer_mod.os, "replace",
+                               side_effect=OSError("replace failed")):
+            with self.assertRaises(OSError):
+                fixer_mod._atomic_write_bytes(target, b"new content\n")
+        self.assertEqual(target.read_bytes(), before)
+        self.assertEqual(sentinel.read_bytes(), b"unrelated file\n")
+        leftovers = sorted(p.name for p in root.iterdir()
+                           if p.name.endswith(".trace-tmp"))
+        self.assertEqual(leftovers, ["app.py.trace-tmp"])
+
     def test_unverified_context_is_refused(self):
         tmp, root = _project()
         self.addCleanup(tmp.cleanup)
