@@ -51,11 +51,21 @@ ROOT_MARKERS = [
 ]
 
 SECRET_PATTERNS = [
-    re.compile(r"(?i)(api[_-]?key|secret|password|passwd|pwd|bearer|token)\s*[:=]\s*['\"]?([^\s'\"]{4,})"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    re.compile(
+        r"(?i)[\"']?(?:api[_-]?key|secret|password|passwd|pwd|bearer|token|"
+        r"client_secret|access_token|refresh_token)[\"']?\s*[:=]\s*"
+        r"[\"']?([^\s\"',}]{4,})"),
     re.compile(r"(?i)(aws_secret_access_key|aws_access_key_id)\s*[:=]\s*['\"]?([^\s'\"]+)"),
-    re.compile(r"sk-[A-Za-z0-9]{8,}"),
-    re.compile(r"ghp_[A-Za-z0-9]{20,}"),
-    re.compile(r"xox[bap]-[A-Za-z0-9-]+"),
+    re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+    re.compile(
+        r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|"
+        r"github_pat_[A-Za-z0-9_]{20,}|xox[bap]-[A-Za-z0-9-]+)\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
+    re.compile(
+        r"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://"
+        r"[^/\s:@]+:([^/\s@]+)@"),
 ]
 
 MAX_CANDIDATE_FILES = 60
@@ -150,10 +160,19 @@ def safe_read(root: Path, target: str | Path,
 # --- error extraction -------------------------------------------------------
 
 PY_TB = re.compile(r'File "([^"]+)", line (\d+)(?:, in (\S+))?')
-GENERIC_LOC = re.compile(r"([\w\-./\\]+\.(?:py|js|ts|tsx|jsx|java|go|rs|cpp|c|cs|rb|php|swift|kt))[:\(](\d+)")
+GENERIC_LOC = re.compile(r"([\w\-./\\]+\.(?:py|pyi|js|jsx|ts|tsx|mjs|cjs|java|go|rs|cpp|cc|c|h|hpp|cs|rb|php|swift|kt|kts|scala|m))[:\(](\d+)")
+NODE_FRAME = re.compile(
+    r"(?m)^\s*at\s+(?:async\s+)?(?:[^\n()]*?\s+\()?"
+    r"((?:file://)?[^\s()]+\.(?:[cm]?[jt]sx?|py|rb|go|rs|java|kt|kts|"
+    r"cs|php|swift|c|h|cpp|cc|hpp|scala|m)):(\d+)(?::\d+)?\)?\s*$")
 
 ERROR_HEADER = re.compile(
     r"(?im)^(.*?(Error|Exception|Traceback|FAILED|failed|panic|error[:\s]).*)$")
+ERROR_MESSAGE = re.compile(
+    r"(?i)(?:\b[A-Za-z_$][\w$]*(?:Error|Exception)\b|"
+    r"\b(?:panic|fatal|failed|failure|assert\w*|segfault)\b|"
+    r"\berror\s+TS\d+\b|\bundefined reference\b)")
+SUMMARY_COUNTER = re.compile(r"(?i)^\d+\s+errors?(?:\s+and\s+\d+\s+warnings?)?\.?$")
 
 
 @dataclass
@@ -174,26 +193,52 @@ def extract_error_info(text: str | None) -> ErrorInfo:
     if not text or not text.strip():
         return ErrorInfo()
     lines = text.strip().splitlines()
-    # Error message: last non-empty line for tracebacks, else first error-ish line.
+    nonempty = [line.strip() for line in lines if line.strip()]
+
+    # Prefer the nearest concrete error line (TypeError/AssertionError/TS error)
+    # over trailing summary counters such as "1 error" or prose after a stack.
     message = ""
-    for line in reversed(lines[-15:]):
-        if line.strip():
-            message = line.strip()[:1000]
+    for line in reversed(nonempty[-40:]):
+        if SUMMARY_COUNTER.match(line):
+            continue
+        if line.startswith(("File ", "at ", "Traceback (most recent call last)")):
+            continue
+        if ERROR_MESSAGE.search(line):
+            message = line[:1000]
             break
+    if not message and nonempty:
+        message = nonempty[-1][:1000]
     header = ERROR_HEADER.search(text)
     if header and len(message) < 10:
         message = header.group(1).strip()[:1000]
+
     frames: list[StackFrame] = []
+    seen: set[tuple[str, int]] = set()
+
+    def add_frame(file_name: str, line_no: int, func: str | None = None) -> None:
+        if file_name.startswith("file://"):
+            file_name = file_name[len("file://"):]
+        key = (file_name, line_no)
+        if key in seen or len(frames) >= 40:
+            return
+        seen.add(key)
+        frames.append(StackFrame(file=file_name, line=line_no, func=func))
+
     for m in PY_TB.finditer(text):
         try:
-            frames.append(StackFrame(file=m.group(1), line=int(m.group(2)),
-                                     func=m.group(3)))
+            add_frame(m.group(1), int(m.group(2)), m.group(3))
         except ValueError:
             pass
     if not frames:
+        for m in NODE_FRAME.finditer(text):
+            try:
+                add_frame(m.group(1), int(m.group(2)))
+            except ValueError:
+                pass
+    if not frames:
         for m in GENERIC_LOC.finditer(text):
             try:
-                frames.append(StackFrame(file=m.group(1), line=int(m.group(2))))
+                add_frame(m.group(1), int(m.group(2)))
             except ValueError:
                 pass
             if len(frames) >= 20:
@@ -223,8 +268,10 @@ def list_candidate_files(root: Path, query: str = "",
             if is_excluded(rel) or not is_readable_name(p):
                 continue
             try:
-                if p.stat().st_size > 500_000:
+                st = p.stat()
+                if st.st_size > 500_000:
                     continue
+                mtime = st.st_mtime
             except OSError:
                 continue
             name = fn.lower()
@@ -234,10 +281,6 @@ def list_candidate_files(root: Path, query: str = "",
                     score += 3
                 if tok in str(rel).lower():
                     score += 1
-            try:
-                mtime = p.stat().st_mtime
-            except OSError:
-                mtime = 0
             scored.append((score, mtime, p))
             count += 1
             if count > 20_000:
@@ -406,6 +449,13 @@ def build_model_context(*,
                         local_summary: str,
                         budget_chars: int = 24_000) -> str:
     """Assemble a minimised, secrets-redacted evidence bundle for the model."""
+    try:
+        budget = max(0, int(budget_chars))
+    except (TypeError, ValueError):
+        budget = 24_000
+    if budget <= 0:
+        return ""
+    sep = "\n\n---\n\n"
     parts: list[str] = [f"USER REQUEST:\n{request_text[:2000]}"]
     if error.message:
         parts.append(f"ERROR MESSAGE:\n{error.message[:2000]}")
@@ -417,14 +467,27 @@ def build_model_context(*,
         f"[{d.tool}]\n{(d.output or d.skipped_reason)[:2000]}" for d in diagnostics)
     if diag_text:
         parts.append(f"DIAGNOSTICS:\n{diag_text[:4000]}")
-    used = sum(len(p) for p in parts)
+    used = sum(len(p) for p in parts) + len(sep) * max(0, len(parts) - 1)
+    omitted = False
     for path, content in files:
-        if used >= budget_chars:
-            parts.append("…[file budget exhausted; remaining files omitted]")
+        header = f"FILE: {path}\n"
+        join_cost = len(sep) if parts else 0
+        room = budget - used - join_cost - len(header)
+        if room <= 0:
+            omitted = True
             break
-        room = budget_chars - used
-        snippet = content[:room - 500] if len(content) > room - 500 else content
-        parts.append(f"FILE: {path}\n{snippet}")
-        used += len(snippet) + 100
-    bundle = "\n\n---\n\n".join(parts)
-    return redact_secrets(bundle[:budget_chars])
+        if len(content) > room:
+            suffix = "\n…[truncated to fit context budget]"
+            snippet = (content[:room - len(suffix)] + suffix
+                       if room > len(suffix) else content[:room])
+        else:
+            snippet = content
+        parts.append(header + snippet)
+        used += join_cost + len(header) + len(snippet)
+    if omitted:
+        marker = "…[file budget exhausted; remaining files omitted]"
+        join_cost = len(sep) if parts else 0
+        if used + join_cost + len(marker) <= budget:
+            parts.append(marker)
+    bundle = sep.join(parts)
+    return redact_secrets(bundle[:budget])

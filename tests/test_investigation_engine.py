@@ -12,6 +12,9 @@ from trace_backend import investigation_engine as eng_mod
 from trace_backend.config import TraceConfig
 from trace_backend.investigation_engine import InvestigationCancelled, InvestigationEngine
 from trace_backend.project_inspector import (
+    ErrorInfo,
+    build_model_context,
+    extract_error_info,
     find_project_root,
     redact_secrets,
     resolve_within_root,
@@ -159,6 +162,57 @@ class TestEngine(unittest.TestCase):
         self.assertIn("severity", system_msg["content"])
         # A review with no crash still produces a usable verdict.
         self.assertEqual(report.summary, "Null deref")
+
+    def test_content_search_reads_relevant_file_not_just_names(self):
+        import os
+        pricing = self.root / "pricing.py"
+        pricing.write_text(
+            "def calculate_total(items):\n    return sum(items)\n")
+        os.utime(pricing, (1_000_000_000, 1_000_000_000))
+        for i in range(25):
+            (self.root / f"decoy_{i:02d}.py").write_text(f"x = {i}\n")
+        engine, ollama = self._engine(
+            response='{"summary":"s","root_cause":"r","confidence":"low"}')
+        req = InvestigationRequest(
+            request_text="calculate_total fails", project_dir=str(self.root),
+            include_screenshot=False)
+        with mock.patch.object(eng_mod, "collect_diagnostics",
+                               return_value=[]), \
+                mock.patch.object(eng_mod, "search_many",
+                                  wraps=eng_mod.search_many) as search:
+            engine.investigate(req)
+        prompt = ollama.last_messages[-1]["content"]
+        self.assertIn(f"FILE: {self.root.resolve() / 'pricing.py'}", prompt)
+        self.assertIn("def calculate_total", prompt)
+        self.assertEqual(search.call_count, 1,
+                         "content search must be reused by intelligence")
+
+    def test_explain_and_review_modes_ignore_auto_fix(self):
+        diff = ("--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,4 @@\n"
+                " def boom(x):\n-    return x.strip()\n"
+                "+    if x is None:\n+        return None\n"
+                "+    return x.strip()\n")
+        response = json.dumps({
+            "summary": "s", "root_cause": "r", "confidence": "medium",
+            "findings": [{"title": "t", "file_path": "app.py",
+                          "start_line": 1, "end_line": 2}],
+            "recommended_fix": {"description": "guard None", "diff": diff},
+        })
+        for mode in ("explain", "review"):
+            with self.subTest(mode=mode):
+                before = (self.root / "app.py").read_text()
+                engine, _ = self._engine(response=response)
+                req = InvestigationRequest(
+                    request_text="Inspect app.py", project_dir=str(self.root),
+                    include_screenshot=False, investigation_type=mode,
+                    auto_fix=True)
+                with mock.patch.object(eng_mod, "collect_diagnostics",
+                                       return_value=[]):
+                    report = engine.investigate(req)
+                self.assertEqual((self.root / "app.py").read_text(), before)
+                self.assertIsNone(report.fix_applied)
+                self.assertTrue(any("Auto-fix ignored" in w
+                                    for w in report.warnings))
 
     def test_cancellation_before_model(self):
         engine, _ = self._engine(delay=2.0)
@@ -456,6 +510,23 @@ class TestFollowUp(unittest.TestCase):
         self.assertIn("def boom(x):", prompt)
         self.assertIn("   1: def boom(x):", prompt)
 
+    def test_follow_up_includes_fix_status_and_new_file(self):
+        engine, ollama = self._engine()
+        (self.root / "helper.py").write_text(
+            "def helper():\n    return 42\n", encoding="utf-8")
+        prior = self._prior().to_dict()
+        prior["fix_applied"] = {"applied": True, "applied_files": ["app.py"],
+                                "dry_run": False, "warnings": []}
+        report = engine.follow_up(
+            self._request(request_text="what changed in helper.py after the fix?"),
+            prior, None, None, investigation_id="inv-child")
+        self.assertEqual(report.follow_up_of, "inv-parent")
+        prompt = ollama.last_messages[-1]["content"]
+        self.assertIn("fix_applied: applied=True", prompt)
+        self.assertIn("files=[app.py]", prompt)
+        self.assertIn("helper.py", prompt)
+        self.assertIn("def helper():", prompt)
+
     def test_follow_up_accepts_a_recalled_report_dict(self):
         engine, ollama = self._engine()
         prior = self._prior().to_dict()
@@ -540,6 +611,54 @@ class TestInspectorSafety(unittest.TestCase):
         out = redact_secrets("API_KEY = 'sk-abcdef1234567890' and password: hunter2")
         self.assertNotIn("sk-abcdef1234567890", out)
         self.assertIn("REDACTED", out)
+
+    def test_modern_secret_shapes_are_redacted(self):
+        secrets_ = [
+            "abcdef1234567890",
+            "jsonsecret12345",
+            "supersecret",
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "MIIBverysecret",
+        ]
+        sample = (
+            "Authorization: Bearer abcdef1234567890\n"
+            '{"api_key": "jsonsecret12345"}\n'
+            "postgres://admin:supersecret@db.internal/app\n"
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop\n"
+            "-----BEGIN PRIVATE KEY-----\nMIIBverysecret\n"
+            "-----END PRIVATE KEY-----\n")
+        out = redact_secrets(sample)
+        for secret in secrets_:
+            self.assertNotIn(secret, out)
+        self.assertIn("REDACTED", out)
+
+    def test_model_context_budget_truncates_instead_of_negative_slicing(self):
+        bundle = build_model_context(
+            request_text="r" * 200, error=ErrorInfo(),
+            files=[(Path("big.py"), "X" * 5000)],
+            diagnostics=[], local_summary="", budget_chars=400)
+        self.assertLessEqual(len(bundle), 400)
+        self.assertIn("FILE: big.py", bundle)
+        self.assertIn("truncated to fit context budget", bundle)
+        self.assertNotIn("X" * 1000, bundle)
+
+    def test_error_extraction_reads_node_and_compiler_locations(self):
+        node = ("TypeError: cannot read properties of undefined\n"
+                "    at handler (C:\\app\\src\\route.ts:42:7)\n"
+                "    at async run (file:///C:/app/src/main.js:8:3)")
+        info = extract_error_info(node)
+        self.assertTrue(info.message.startswith("TypeError:"))
+        locations = [(f.file, f.line) for f in info.frames]
+        self.assertIn(("C:\\app\\src\\route.ts", 42), locations)
+        self.assertTrue(any(p.endswith("main.js") and n == 8
+                            for p, n in locations))
+
+        tsc = ("src/app.ts(12,4): error TS2322: Type 'string' is not "
+               "assignable to type 'number'.\nFound 1 error.\n")
+        info = extract_error_info(tsc)
+        self.assertTrue(info.message.startswith("src/app.ts(12,4): error TS2322"))
+        self.assertEqual((info.frames[0].file, info.frames[0].line),
+                         ("src/app.ts", 12))
 
 
 class _StreamingOllama:

@@ -228,6 +228,12 @@ class InvestigationStore:
             job.status = "error"
             job.error = {"code": "internal", "message": f"{type(e).__name__}: {e}"}
         finally:
+            if job.status == "running":
+                job.status = "error"
+                job.error = job.error or {
+                    "code": "internal",
+                    "message": "Investigation ended unexpectedly.",
+                }
             done = ProgressEvent(job.id, job.status,
                                  f"Investigation {job.status}.", job.progress)
             try:
@@ -342,7 +348,16 @@ class InvestigationStore:
             previous = report.get("fix_applied")
             if isinstance(previous, dict) and previous.get("applied"):
                 return {"ok": False, "reason": "This patch was already applied."}
-            project_dir = self.request_context(inv_id).get("project_dir") or None
+            context = self.request_context(inv_id)
+            investigation_type = str(
+                context.get("investigation_type") or "debug").lower()
+            if investigation_type != "debug":
+                return {
+                    "ok": False,
+                    "applied": False,
+                    "reason": "apply-fix is only available in debug mode",
+                }
+            project_dir = context.get("project_dir") or None
             outcome = self.engine.apply_fix(report, project_dir, dry_run=dry_run)
             if outcome.get("applied") and not dry_run:
                 report["fix_applied"] = dict(outcome)
@@ -356,7 +371,8 @@ class InvestigationStore:
         if job is not None:
             return {"request_text": job.request.request_text,
                     "project_dir": job.request.project_dir or "",
-                    "follow_up_of": job.request.follow_up_of or ""}
+                    "follow_up_of": job.request.follow_up_of or "",
+                    "investigation_type": job.request.investigation_type}
         if self.history is None:
             return {}
         payload = self.history.get(inv_id) or {}
