@@ -66,6 +66,40 @@ class TestApplyDiff(unittest.TestCase):
             self.assertEqual((root / "app.py").read_bytes(), before)
             self.assertFalse((root / "app.py.trace-bak").exists())
 
+    def test_runtime_failure_on_second_file_rolls_back_first(self):
+        from unittest import mock
+        from trace_backend import code_fixer as fixer_mod
+
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        (root / "other.py").write_text("value = 1\n", encoding="utf-8")
+        first_before = (root / "app.py").read_bytes()
+        second_before = (root / "other.py").read_bytes()
+        diff = (GOOD_DIFF
+                + "--- a/other.py\n+++ b/other.py\n@@ -1,1 +1,1 @@\n"
+                  "-value = 1\n+value = 2\n")
+        real = fixer_mod._atomic_write_bytes
+        calls: list[Path] = []
+
+        def flaky(path, data):
+            calls.append(path)
+            if len(calls) == 4:  # second file's target write
+                raise OSError("disk full")
+            return real(path, data)
+
+        with mock.patch.object(fixer_mod, "_atomic_write_bytes",
+                               side_effect=flaky):
+            res = apply_unified_diff(root, diff)
+        self.assertFalse(res.ok)
+        self.assertFalse(res.applied)
+        self.assertEqual(res.applied_files, [])
+        self.assertEqual(res.backup_paths, [])
+        self.assertEqual((root / "app.py").read_bytes(), first_before)
+        self.assertEqual((root / "other.py").read_bytes(), second_before)
+        self.assertFalse((root / "app.py.trace-bak").exists())
+        self.assertFalse((root / "other.py.trace-bak").exists())
+        self.assertTrue(any("Rolled back" in w for w in res.warnings))
+
     def test_unverified_context_is_refused(self):
         tmp, root = _project()
         self.addCleanup(tmp.cleanup)
@@ -272,6 +306,34 @@ class TestEngineAutoFix(unittest.TestCase):
         reopened.delete_history("case")
         reopened.history.record_fix("case", {"applied": True})
         self.assertIsNone(reopened.resolve_report("case"))
+
+    def test_apply_fix_refused_for_explain_and_review(self):
+        from types import SimpleNamespace
+        from trace_backend.server import InvestigationStore
+
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        config = TraceConfig(history_dir=str(root / "journal"))
+        store = InvestigationStore(InvestigationEngine(config), config)
+        before = (root / "app.py").read_text()
+        for mode in ("explain", "review"):
+            with self.subTest(mode=mode):
+                job_id = f"inv-{mode}"
+                store.jobs[job_id] = SimpleNamespace(
+                    id=job_id, status="done",
+                    request=InvestigationRequest(
+                        request_text="inspect", project_dir=str(root),
+                        include_screenshot=False, investigation_type=mode),
+                    report={
+                        "investigation_id": job_id,
+                        "project_root": str(root),
+                        "recommended_fix": {
+                            "diff": GOOD_DIFF, "diff_verified": True},
+                    })
+                out = store.apply_fix(job_id, False)
+                self.assertFalse(out["ok"])
+                self.assertIn("debug mode", out["reason"])
+                self.assertEqual((root / "app.py").read_text(), before)
 
     def test_apply_report_fix_helper(self):
         tmp, root = _project()

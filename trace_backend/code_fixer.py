@@ -56,6 +56,18 @@ class FixResult:
         }
 
 
+def _decode_text(data: bytes) -> tuple[list[str], bool, str, str]:
+    enc = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+    try:
+        raw = data.decode(enc)
+    except UnicodeDecodeError:
+        # latin-1 maps every byte; encode->decode round-trips losslessly.
+        enc = "latin-1"
+        raw = data.decode(enc)
+    ends = raw.endswith("\n")
+    return raw.splitlines(), ends, ("\r\n" if b"\r\n" in data else "\n"), enc
+
+
 def _read_text(path: Path) -> tuple[list[str], bool, str, str]:
     """Return (lines, ends_with_newline, line_ending, encoding).
 
@@ -67,16 +79,35 @@ def _read_text(path: Path) -> tuple[list[str], bool, str, str]:
       CRLF file does not come back with rewritten endings.
     Never raises (caller handles).
     """
-    data = path.read_bytes()
-    enc = "utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8"
+    return _decode_text(path.read_bytes())
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write ``data`` through a sibling temp file and atomic replace."""
+    tmp = path.parent / (path.name + ".trace-tmp")
     try:
-        raw = data.decode(enc)
-    except UnicodeDecodeError:
-        # latin-1 maps every byte; encode->decode round-trips losslessly.
-        enc = "latin-1"
-        raw = data.decode(enc)
-    ends = raw.endswith("\n")
-    return raw.splitlines(), ends, ("\r\n" if b"\r\n" in data else "\n"), enc
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+
+
+def _restore_backup_state(bak: Path, had_bak: bool, prev_bak: bytes | None,
+                          bak1: Path, had_bak1: bool) -> None:
+    """Best-effort undo of one backup write/rotation during a failed patch."""
+    try:
+        if had_bak and prev_bak is not None:
+            _atomic_write_bytes(bak, prev_bak)
+        elif not had_bak and bak.exists():
+            bak.unlink()
+        if had_bak and not had_bak1 and bak1.exists():
+            bak1.unlink()
+    except OSError:
+        pass
 
 
 def _read_lines(path: Path) -> tuple[list[str], bool]:
@@ -146,7 +177,7 @@ def apply_unified_diff(
     # Preflight the entire patch before editing the first file. A stale
     # second file must not leave a half-applied fix or rotate a good backup.
     # The write pass still checks each file at the point of use.
-    if not dry_run and (len(by_file) > 1 or res.skipped):
+    if not dry_run:
         check = apply_unified_diff(root, diff, dry_run=True)
         if not check.ok:
             res.skipped = check.skipped
@@ -160,6 +191,7 @@ def apply_unified_diff(
         return res
 
     overall_ok = True
+    rollback: list[dict] = []
     for rel, file_hunks in by_file.items():
         resolved = resolve_within_root(root, rel)
         if resolved is None:
@@ -236,8 +268,9 @@ def apply_unified_diff(
             continue
 
         try:
+            original_bytes = resolved.read_bytes() if exists else None
             if exists:
-                lines, ends_nl, eol, enc = _read_text(resolved)
+                lines, ends_nl, eol, enc = _decode_text(original_bytes)
             else:
                 # Brand-new file: plain UTF-8, platform-neutral LF.
                 lines, ends_nl, eol, enc = [], True, "\n", "utf-8"
@@ -258,13 +291,24 @@ def apply_unified_diff(
                     lines[idx:idx + len(old)] = list(new)
             # Re-join with the file's OWN line ending, not a bolted-on LF.
             text = eol.join(lines) + (eol if (lines and ends_nl) else "")
+            bak: Path | None = None
+            had_bak = had_bak1 = False
+            prev_bak: bytes | None = None
+            bak1 = Path("")
             if create_backup and exists:
                 bak = _backup_path(resolved)
+                bak1 = Path(str(bak) + "-1")
+                had_bak = bak.exists()
+                had_bak1 = bak1.exists()
+                prev_bak = bak.read_bytes() if had_bak else None
                 try:
                     _rotate_backup_once(bak)
-                    bak.write_bytes(resolved.read_bytes())
+                    _atomic_write_bytes(bak, original_bytes or b"")
                     res.backup_paths.append(str(bak))
                 except OSError as e:
+                    if bak is not None:
+                        _restore_backup_state(bak, had_bak, prev_bak,
+                                              bak1, had_bak1)
                     overall_ok = False
                     res.warnings.append(f"Backup failed for {rel}: {e}")
                     res.skipped.append(rel)
@@ -273,23 +317,32 @@ def apply_unified_diff(
                 try:
                     resolved.parent.mkdir(parents=True, exist_ok=True)
                 except OSError as e:
+                    if bak is not None:
+                        _restore_backup_state(bak, had_bak, prev_bak,
+                                              bak1, had_bak1)
+                        if str(bak) in res.backup_paths:
+                            res.backup_paths.remove(str(bak))
                     overall_ok = False
                     res.warnings.append(f"Could not create {rel}: {e}")
                     res.skipped.append(rel)
                     continue
-            tmp = resolved.parent / (resolved.name + ".trace-tmp")
             try:
                 # Save in the file's ORIGINAL encoding (and BOM state), so a
                 # fix never silently rewrites a whole file's bytes.
-                tmp.write_bytes(text.encode(enc))
-                os.replace(tmp, resolved)
-            finally:
-                try:
-                    if tmp.exists():
-                        tmp.unlink()
-                except OSError:
-                    pass
+                _atomic_write_bytes(resolved, text.encode(enc))
+            except OSError:
+                if bak is not None:
+                    _restore_backup_state(bak, had_bak, prev_bak,
+                                          bak1, had_bak1)
+                    if str(bak) in res.backup_paths:
+                        res.backup_paths.remove(str(bak))
+                raise
             res.applied_files.append(rel)
+            rollback.append({
+                "rel": rel, "path": resolved, "original": original_bytes,
+                "backup": bak, "had_bak": had_bak, "prev_bak": prev_bak,
+                "bak1": bak1, "had_bak1": had_bak1,
+            })
         except OSError as e:
             overall_ok = False
             res.warnings.append(f"Could not write {rel}: {e}")
@@ -298,6 +351,31 @@ def apply_unified_diff(
             overall_ok = False
             res.warnings.append(f"Could not apply fix to {rel}: {e}")
             res.skipped.append(rel)
+
+    if not overall_ok and rollback:
+        failed_rollbacks = 0
+        for item in reversed(rollback):
+            try:
+                if item["original"] is None:
+                    if item["path"].exists():
+                        item["path"].unlink()
+                else:
+                    _atomic_write_bytes(item["path"], item["original"])
+            except OSError:
+                failed_rollbacks += 1
+            if item["backup"] is not None:
+                _restore_backup_state(
+                    item["backup"], item["had_bak"], item["prev_bak"],
+                    item["bak1"], item["had_bak1"])
+        res.applied_files.clear()
+        res.backup_paths.clear()
+        if failed_rollbacks:
+            res.warnings.append(
+                f"Rollback incomplete for {failed_rollbacks} file(s); "
+                "inspect the project tree before retrying.")
+        else:
+            res.warnings.append(
+                f"Rolled back {len(rollback)} file(s) after a later patch failure.")
 
     res.ok = overall_ok and not res.skipped and bool(res.applied_files)
     res.applied = bool(res.applied_files) and not res.dry_run
