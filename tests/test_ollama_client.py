@@ -152,6 +152,63 @@ class TestOllamaClient(unittest.TestCase):
             with self.assertRaises(OllamaError):
                 client.generate("hi", stream=True)
 
+    def test_empty_nonstream_reply_raises(self):
+        client = OllamaClient(_cfg())
+        for payload in (b'{"message": {"content": ""}}',
+                        b'{"message": {"content": "   "}}'):
+            with self.subTest(payload=payload):
+                with mock.patch("urllib.request.urlopen",
+                                return_value=FakeResp(payload)):
+                    with self.assertRaises(OllamaError) as cm:
+                        client.generate("hi")
+                self.assertIn("empty", str(cm.exception).lower())
+
+    def test_incomplete_and_empty_streams_raise(self):
+        client = OllamaClient(_cfg())
+        cases = [
+            (b'{"message": {"content": "partial"}, "done": false}\n',
+             "truncated"),
+            (b'{"message": {"content": ""}, "done": true}\n', "empty"),
+            (b'not-json\n', "malformed"),
+            (b'{"error": "boom"}\n', "boom"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                with mock.patch("urllib.request.urlopen",
+                                return_value=FakeResp(payload)):
+                    with self.assertRaises(OllamaError) as cm:
+                        client.generate("hi", stream=True)
+                self.assertIn(expected, str(cm.exception).lower())
+
+    def test_transient_http_failure_is_retried(self):
+        cfg = TraceConfig(ollama_host="http://127.0.0.1:11434",
+                          ollama_model="gemma4:31b-cloud",
+                          provider_max_retries=1,
+                          provider_retry_backoff_s=0.0)
+        client = OllamaClient(cfg)
+        err = urllib.error.HTTPError(
+            "http://x/api/chat", 503, "Unavailable", {},
+            io.BytesIO(b"temporarily unavailable"))
+        payload = b'{"message": {"content": "hello"}}'
+        with mock.patch("urllib.request.urlopen",
+                        side_effect=[err, FakeResp(payload)]) as m:
+            self.assertEqual(client.generate("hi"), "hello")
+        self.assertEqual(m.call_count, 2)
+
+    def test_auth_error_is_not_retried(self):
+        cfg = TraceConfig(ollama_host="http://127.0.0.1:11434",
+                          ollama_model="gemma4:31b-cloud",
+                          provider_max_retries=2,
+                          provider_retry_backoff_s=0.0)
+        client = OllamaClient(cfg)
+        err = urllib.error.HTTPError(
+            "http://x/api/chat", 401, "Unauthorized", {},
+            io.BytesIO(b"bad key"))
+        with mock.patch("urllib.request.urlopen", side_effect=err) as m:
+            with self.assertRaises(OllamaAuthError):
+                client.generate("hi")
+        self.assertEqual(m.call_count, 1)
+
 
 class TestOpenAICompatibleStreaming(unittest.TestCase):
     def _client(self):
@@ -205,6 +262,33 @@ class TestOpenAICompatibleStreaming(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=Dropping(b"")):
             with self.assertRaises(OllamaConnectionError):
                 self._client().chat([{"role": "user", "content": "hi"}], stream=True)
+
+    def test_incomplete_empty_and_malformed_streams_raise(self):
+        client = self._client()
+        cases = [
+            (b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n',
+             "before completion"),
+            (b'data: [DONE]\n\n', "empty"),
+            (b'data: not-json\n\n', "malformed"),
+            (b'data: {"error":{"message":"nope"}}\n\n', "nope"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                with mock.patch("urllib.request.urlopen",
+                                return_value=FakeResp(payload)):
+                    with self.assertRaises(OllamaError) as cm:
+                        client.chat([{"role": "user", "content": "hi"}],
+                                    stream=True)
+                self.assertIn(expected, str(cm.exception).lower())
+
+    def test_stream_with_finish_reason_without_done_marker_is_complete(self):
+        stream = (b'data: {"choices":[{"delta":{"content":"hel"}}]}\n\n'
+                  b'data: {"choices":[{"delta":{"content":"lo"},'
+                  b'"finish_reason":"stop"}]}\n\n')
+        with mock.patch("urllib.request.urlopen", return_value=FakeResp(stream)):
+            out = self._client().chat([{"role": "user", "content": "hi"}],
+                                      stream=True)
+        self.assertEqual(out, "hello")
 
 
 class TestResponseLimits(unittest.TestCase):

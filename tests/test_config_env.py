@@ -123,6 +123,22 @@ class TestConfigEnv(unittest.TestCase):
         self.assertIn("TRACE_BIND_PORT must be an integer", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_provider_retry_env_parse_and_bounds(self):
+        with mock.patch("trace_backend.config._candidate_env_files",
+                        return_value=[]):
+            with mock.patch.dict(os.environ,
+                                 {"TRACE_PROVIDER_RETRIES": "1",
+                                  "TRACE_PROVIDER_RETRY_BACKOFF_S": "0.5"}):
+                cfg = TraceConfig.from_env()
+        self.assertEqual(cfg.provider_max_retries, 1)
+        self.assertEqual(cfg.provider_retry_backoff_s, 0.5)
+        for bad in (-1, 6):
+            self.assertTrue(any("provider_max_retries" in p for p in
+                                TraceConfig(provider_max_retries=bad).validate()))
+        for bad in (-0.1, 11.0):
+            self.assertTrue(any("provider_retry_backoff_s" in p for p in
+                                TraceConfig(provider_retry_backoff_s=bad).validate()))
+
     def test_provider_urls_validate_authority_and_path(self):
         for base in ("http://", "http://localhost:", "http://localhost:65536",
                      "http://local host", "http://@localhost", "http://localhost?",

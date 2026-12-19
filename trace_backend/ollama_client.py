@@ -50,6 +50,9 @@ class OllamaResponseTooLargeError(OllamaError):
     pass
 
 
+_RETRYABLE_HTTP = {408, 425, 429, 500, 502, 503, 504}
+
+
 # --- Client -----------------------------------------------------------------
 
 @dataclass
@@ -115,6 +118,69 @@ class OllamaClient:
             if remaining < 0:
                 self._response_too_large()
             yield line
+
+    def _retry_count(self) -> int:
+        try:
+            return max(0, min(5, int(getattr(
+                self.config, "provider_max_retries", 2))))
+        except (TypeError, ValueError):
+            return 2
+
+    def _retry_delay(self, attempt: int) -> float:
+        try:
+            base = float(getattr(
+                self.config, "provider_retry_backoff_s", 0.2))
+        except (TypeError, ValueError):
+            base = 0.2
+        base = max(0.0, min(10.0, base))
+        return min(10.0, base * (2 ** attempt))
+
+    @staticmethod
+    def _check_cancel(cancel_event: threading.Event | None) -> None:
+        if cancel_event is not None and cancel_event.is_set():
+            raise OllamaCancelledError("Provider request cancelled by user.")
+
+    def _sleep_before_retry(self, attempt: int,
+                            cancel_event: threading.Event | None) -> None:
+        deadline = time.monotonic() + self._retry_delay(attempt)
+        while True:
+            self._check_cancel(cancel_event)
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(0.05, left))
+
+    def _open_with_retry(self, req, timeout: float,
+                         cancel_event: threading.Event | None):
+        """Open a request, retrying only bounded transient transport/5xx errors."""
+        attempts = self._retry_count() + 1
+        for attempt in range(attempts):
+            self._check_cancel(cancel_event)
+            try:
+                return urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code in _RETRYABLE_HTTP and attempt + 1 < attempts:
+                    try:
+                        exc.close()
+                    except Exception:
+                        pass
+                    self._sleep_before_retry(attempt, cancel_event)
+                    continue
+                raise
+            except (socket.timeout, TimeoutError):
+                raise
+            except urllib.error.URLError as exc:
+                if isinstance(exc.reason, (socket.timeout, TimeoutError)):
+                    raise
+                if attempt + 1 < attempts:
+                    self._sleep_before_retry(attempt, cancel_event)
+                    continue
+                raise
+            except (ConnectionError, http.client.HTTPException, OSError):
+                if attempt + 1 < attempts:
+                    self._sleep_before_retry(attempt, cancel_event)
+                    continue
+                raise
 
     # -- helpers ------------------------------------------------------------
     def _headers(self) -> dict:
@@ -226,7 +292,9 @@ class OllamaClient:
                                      data=json.dumps(payload).encode("utf-8"),
                                      headers=self._openai_headers(), method="POST")
         try:
-            resp_cm = urllib.request.urlopen(req, timeout=timeout)
+            resp_cm = self._open_with_retry(req, timeout, cancel_event)
+        except OllamaError:
+            raise
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -251,11 +319,20 @@ class OllamaClient:
             if not stream:
                 raw = self._read_response(resp_cm)
                 data = json.loads(raw.decode("utf-8", "replace"))
-                choices = data.get("choices", [])
-                content = (choices[0].get("message", {}).get("content")
-                           if choices else None)
-                if not content:
-                    raise OllamaError("Provider returned no assistant message.")
+                if isinstance(data, dict) and data.get("error"):
+                    raise OllamaError(
+                        f"Provider error: {str(data['error'])[:500]}")
+                choices = data.get("choices", []) if isinstance(data, dict) else []
+                content = None
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message", {})
+                    if isinstance(msg, dict):
+                        content = msg.get("content")
+                if content is None or not str(content).strip():
+                    raise OllamaError(
+                        "Provider returned no assistant message.",
+                        hint="Retry; the provider may have returned an empty "
+                             "reply or still be loading the model.")
                 content = str(content)
                 self._ensure_response_size(len(content))
                 return content
@@ -285,6 +362,8 @@ class OllamaClient:
                             timeout: float) -> str:
         parts: list[str] = []
         total = 0
+        saw_done = False
+        saw_finish = False
         for line in self._response_lines(resp, cancel_event, timeout):
             raw = (line.decode("utf-8", "replace")
                    if isinstance(line, bytes) else line).strip()
@@ -293,19 +372,30 @@ class OllamaClient:
             if not raw.startswith("data:"):
                 continue
             data = raw[5:].strip()
-            if not data or data == "[DONE]":
-                if data == "[DONE]":
-                    break
+            if not data:
                 continue
+            if data == "[DONE]":
+                saw_done = True
+                break
             try:
                 chunk = json.loads(data)
-            except json.JSONDecodeError:
-                continue  # tolerate a malformed frame
+            except json.JSONDecodeError as exc:
+                raise OllamaError(
+                    "Provider stream returned a malformed frame.",
+                    hint="Retry the request; check the provider endpoint.") from exc
             if not isinstance(chunk, dict):
-                continue
+                raise OllamaError(
+                    "Provider stream returned an unexpected frame.",
+                    hint="Retry the request; check the provider endpoint.")
+            if chunk.get("error"):
+                raise OllamaError(
+                    f"Provider stream error: {str(chunk['error'])[:500]}",
+                    hint="Check the provider configuration and retry.")
             choices = chunk.get("choices") or []
             delta = ""
             if choices and isinstance(choices[0], dict):
+                if choices[0].get("finish_reason"):
+                    saw_finish = True
                 msg = choices[0].get("delta") or choices[0].get("message") or {}
                 if isinstance(msg, dict):
                     delta = msg.get("content") or ""
@@ -318,8 +408,16 @@ class OllamaClient:
                         on_token(delta)
                     except Exception:
                         pass
-            # finish_reason present (e.g. "stop") — keep reading to [DONE].
-        return "".join(parts)
+        if not (saw_done or saw_finish):
+            raise OllamaError(
+                "Provider stream ended before completion; the reply may be truncated.",
+                hint="Retry the request; check the provider connection.")
+        text = "".join(parts)
+        if not text.strip():
+            raise OllamaError(
+                "Provider returned an empty assistant message.",
+                hint="Retry; the provider may still be loading the model.")
+        return text
 
     def generate(self, prompt: str, *, system: str | None = None,
                  images: list[str] | None = None,
@@ -375,7 +473,9 @@ class OllamaClient:
         req = urllib.request.Request(url, data=body,
                                      headers=self._headers(), method="POST")
         try:
-            resp_cm = urllib.request.urlopen(req, timeout=timeout)
+            resp_cm = self._open_with_retry(req, timeout, cancel_event)
+        except OllamaError:
+            raise
         except urllib.error.HTTPError as e:
             err_body = ""
             try:
@@ -438,13 +538,25 @@ class OllamaClient:
                 hint="Retry the request; check the Ollama server version.",
             ) from e
         if isinstance(data, dict):
+            if data.get("error"):
+                raise OllamaError(
+                    f"Ollama error: {str(data['error'])[:500]}")
             msg = data.get("message", {})
             if isinstance(msg, dict) and "content" in msg:
-                content = str(msg["content"])
+                content = str(msg.get("content") or "")
+                if not content.strip():
+                    raise OllamaError(
+                        "Ollama returned an empty assistant response.",
+                        hint="Retry; the model may still be loading or the "
+                             "prompt produced no output.")
                 self._ensure_response_size(len(content))
                 return content
             if "response" in data:  # /api/generate shape
-                content = str(data["response"])
+                content = str(data.get("response") or "")
+                if not content.strip():
+                    raise OllamaError(
+                        "Ollama returned an empty assistant response.",
+                        hint="Retry; the model may still be loading.")
                 self._ensure_response_size(len(content))
                 return content
         raise OllamaError(f"Unexpected Ollama response shape: {str(raw)[:300]}")
@@ -453,6 +565,7 @@ class OllamaClient:
                      timeout: float) -> str:
         parts: list[str] = []
         total = 0
+        saw_done = False
         for line in self._response_lines(resp, cancel_event, timeout):
             line = line.strip()
             if not line:
@@ -460,10 +573,18 @@ class OllamaClient:
             try:
                 chunk = json.loads(line.decode("utf-8", "replace")
                                    if isinstance(line, bytes) else line)
-            except json.JSONDecodeError:
-                continue  # tolerate malformed chunk
+            except json.JSONDecodeError as exc:
+                raise OllamaError(
+                    "Ollama stream returned a malformed frame.",
+                    hint="Retry the request; check the Ollama server.") from exc
             if not isinstance(chunk, dict):
-                continue
+                raise OllamaError(
+                    "Ollama stream returned an unexpected frame.",
+                    hint="Retry the request; check the Ollama server.")
+            if chunk.get("error"):
+                raise OllamaError(
+                    f"Ollama stream error: {str(chunk['error'])[:500]}",
+                    hint="Check the Ollama server and retry.")
             msg = chunk.get("message", {})
             delta = msg.get("content", "") if isinstance(msg, dict) else ""
             if isinstance(delta, str) and delta:
@@ -476,5 +597,15 @@ class OllamaClient:
                     except Exception:
                         pass
             if chunk.get("done"):
+                saw_done = True
                 break
-        return "".join(parts)
+        if not saw_done:
+            raise OllamaError(
+                "Ollama stream ended before completion; the reply may be truncated.",
+                hint="Retry the request; check the Ollama server connection.")
+        text = "".join(parts)
+        if not text.strip():
+            raise OllamaError(
+                "Ollama returned an empty assistant response.",
+                hint="Retry; the model may still be loading.")
+        return text

@@ -87,6 +87,10 @@ class TraceConfig:
     connect_timeout_s: float = 5.0
     read_timeout_s: float = 120.0
     list_models_timeout_s: float = 10.0
+    # Transient provider failures (connection reset, 429, 5xx) are retried
+    # with bounded exponential backoff; auth/model errors are never retried.
+    provider_max_retries: int = 2
+    provider_retry_backoff_s: float = 0.2
     max_context_chars: int = 24_000
     max_file_bytes: int = 200_000
     max_screenshot_dim: int = 1280
@@ -168,6 +172,14 @@ class TraceConfig:
             "TRACE_MAX_ITERATIONS",
             os.environ.get("TRACE_MAX_ITERATIONS", str(DEFAULT_MAX_ITERATIONS)),
             minimum=2, maximum=1000)
+        provider_max_retries = parse_int(
+            "TRACE_PROVIDER_RETRIES",
+            os.environ.get("TRACE_PROVIDER_RETRIES", "2"),
+            minimum=0, maximum=5)
+        provider_retry_backoff_s = parse_float(
+            "TRACE_PROVIDER_RETRY_BACKOFF_S",
+            os.environ.get("TRACE_PROVIDER_RETRY_BACKOFF_S", "0.2"),
+            minimum=0.0, maximum=10.0)
 
         if problems:
             raise TraceConfigError("Invalid Trace configuration: " + "; ".join(problems))
@@ -189,6 +201,8 @@ class TraceConfig:
             api_base=api_base,
             connect_timeout_s=float(connect_timeout_s),
             read_timeout_s=float(read_timeout_s),
+            provider_max_retries=int(provider_max_retries),
+            provider_retry_backoff_s=float(provider_retry_backoff_s),
             bind_host=os.environ.get("TRACE_BIND_HOST", DEFAULT_BIND_HOST),
             bind_port=int(bind_port),
             history_enabled=os.environ.get("TRACE_HISTORY", "1").strip().lower()
@@ -275,6 +289,15 @@ class TraceConfig:
                 f"max_iterations must be between 2 and 1000, got "
                 f"{self.max_iterations!r} (TRACE_MAX_ITERATIONS); the happy "
                 "path needs ~13 steps")
+        if not (0 <= int(self.provider_max_retries) <= 5):
+            problems.append(
+                "provider_max_retries must be between 0 and 5, got "
+                f"{self.provider_max_retries!r} (TRACE_PROVIDER_RETRIES)")
+        if not (0 <= float(self.provider_retry_backoff_s) <= 10):
+            problems.append(
+                "provider_retry_backoff_s must be between 0 and 10, got "
+                f"{self.provider_retry_backoff_s!r} "
+                "(TRACE_PROVIDER_RETRY_BACKOFF_S)")
         return problems
 
     def require_valid(self) -> None:
@@ -296,6 +319,8 @@ class TraceConfig:
             "allow_file_edits": self.allow_file_edits,
             "allow_test_execution": self.allow_test_execution,
             "max_iterations": self.max_iterations,
+            "provider_max_retries": self.provider_max_retries,
+            "provider_retry_backoff_s": self.provider_retry_backoff_s,
             "feature_flags": dict(self.feature_flags),
             "cloud_note": (
                 f"Model {self.ollama_model!r} may process submitted context "
