@@ -257,6 +257,48 @@ class TestParallelFanOut(unittest.TestCase):
         self.assertEqual(s.value[0], {"a": "A", "b": "B"})
         self.assertEqual(order, ["a", "b"])
 
+    def test_parallel_branches_share_single_deadline(self):
+        """Multiple hung branches must share one node deadline, not N x timeout."""
+        g = Graph("deadline", cancel_exc_type=KeyboardInterrupt)
+        release = threading.Event()
+        done_a = threading.Event()
+        done_b = threading.Event()
+
+        def slow_a(state):
+            try:
+                release.wait(timeout=5.0)
+            finally:
+                done_a.set()
+            return "A"
+
+        def slow_b(state):
+            try:
+                release.wait(timeout=5.0)
+            finally:
+                done_b.set()
+            return "B"
+
+        def fast_c(state):
+            return "C"
+
+        def merge(state, results, timings):
+            state.value.append(results)
+            return END
+
+        g.add_parallel("joint", {"a": slow_a, "b": slow_b, "c": fast_c}, merge=merge)
+        s = _State()
+        t0 = time.monotonic()
+        with mock.patch.object(agent_graph, "_BRANCH_TIMEOUT_S", 0.2):
+            g.run(s, "joint")
+        elapsed = time.monotonic() - t0
+        release.set()
+        self.assertTrue(done_a.wait(5.0))
+        self.assertTrue(done_b.wait(5.0))
+        self.assertEqual(s.value[0], {"a": None, "b": None, "c": "C"})
+        # If the timeout had been applied per-branch, two hung branches would
+        # take >= 0.4s; with a shared deadline it settles near 0.2s.
+        self.assertLess(elapsed, 0.35)
+
 
 class TestIntrospection(unittest.TestCase):
     def test_describe_lists_node_kinds(self):

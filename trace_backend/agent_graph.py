@@ -226,10 +226,10 @@ class Graph:
         ``branches`` map a result key to a callable ``(state) -> value``.
         On a worker error the branch yields ``None`` (fault-isolated) —
         except for ``cancel_exc_type``, which is re-raised so cancellation
-        stays prompt. Each branch waits at most ``_BRANCH_TIMEOUT_S`` seconds;
-        a branch that overruns is recorded as failed and the pool is abandoned
-        without joining, so a hung branch can outlive the run but never stall
-        it. ``merge(state, results, timings)`` runs serially on
+        stays prompt. The node waits at most ``_BRANCH_TIMEOUT_S`` seconds
+        across its branches; any branch still running at the deadline is
+        recorded as failed and the pool is abandoned without joining, so a
+        hung branch can outlive the run but never stall it. ``merge(state, results, timings)`` runs serially on
         the caller thread and returns the next node name; ``timings`` maps
         each branch key to its seconds. Timings are also recorded on the
         run trace (``state.run_trace.parallel_timings``), so reports can
@@ -288,13 +288,16 @@ class Graph:
                 try:
                     futures = [(k, fn, executor.submit(_timed, k, fn))
                                for k, fn in keyed]
+                    deadline = time.monotonic() + _BRANCH_TIMEOUT_S
                     for key, _fn, fut in futures:
                         self._check_cancelled(cancel)
+                        remaining = max(0.0, deadline - time.monotonic())
                         try:
-                            results[key] = fut.result(timeout=_BRANCH_TIMEOUT_S)
+                            results[key] = fut.result(timeout=remaining)
                         except (FutureTimeoutError, TimeoutError):
-                            # Bound the wait per branch, record the fault, and
-                            # move on — the other branches still deliver.
+                            # Bound the total node wait to _BRANCH_TIMEOUT_S,
+                            # record the fault, and move on — finished branches
+                            # still deliver.
                             results[key] = None
                             fut.cancel()
                         except BaseException as e:  # noqa: BLE001
