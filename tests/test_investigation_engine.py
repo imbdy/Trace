@@ -187,6 +187,38 @@ class TestEngine(unittest.TestCase):
         self.assertEqual(search.call_count, 1,
                          "content search must be reused by intelligence")
 
+    def test_extra_context_is_included_in_analysis_prompt(self):
+        engine, ollama = self._engine()
+        req = InvestigationRequest(
+            request_text="Why does app.py crash?",
+            project_dir=str(self.root),
+            include_screenshot=False,
+            extra_context="Reproduced only after running with --strict mode; token=sk-secret1234567890",
+        )
+        with mock.patch.object(eng_mod, "collect_diagnostics", return_value=[]):
+            engine.investigate(req)
+        prompt = ollama.last_messages[-1]["content"]
+        self.assertIn("ADDITIONAL CONTEXT:", prompt)
+        self.assertIn("--strict mode", prompt)
+        self.assertNotIn("sk-secret1234567890", prompt)
+
+    def test_extra_context_preserved_when_files_fill_budget(self):
+        (self.root / "app.py").write_text(
+            "def boom(x):\n    return x.strip()\n" + "x = 1\n" * 6000)
+        engine, ollama = self._engine()
+        req = InvestigationRequest(
+            request_text="Why does app.py crash?",
+            project_dir=str(self.root),
+            include_screenshot=False,
+            extra_context="Reproduced only after running with --strict mode",
+        )
+        with mock.patch.object(eng_mod, "collect_diagnostics", return_value=[]):
+            engine.investigate(req)
+        prompt = ollama.last_messages[-1]["content"]
+        self.assertIn("ADDITIONAL CONTEXT:", prompt)
+        self.assertIn("--strict mode", prompt)
+        self.assertIn("FILE:", prompt)
+
     def test_explain_and_review_modes_ignore_auto_fix(self):
         diff = ("--- a/app.py\n+++ b/app.py\n@@ -1,2 +1,4 @@\n"
                 " def boom(x):\n-    return x.strip()\n"

@@ -1061,17 +1061,26 @@ def _stream_thinker(emit: Callable[[str, str], None]) -> Callable[[str], None]:
 def _node_analyze(state: AgentState) -> str:
     """Assemble the evidence bundle and ask the model for a structured verdict."""
     state.emit("model_analysis", "Thinking through the evidence…")
+    # extra_context/intelligence/test_note are raw disk or caller text
+    # (search hits, TODO lines, test output); redact them and reserve room
+    # out of the model context budget so large files do not crowd them out.
+    extra_ctx = (f"ADDITIONAL CONTEXT:\n{state.request.extra_context.strip()[:4000]}"
+                 if state.request.extra_context and state.request.extra_context.strip()
+                 else "")
+    extras = [redact_secrets(x)
+              for x in (extra_ctx, state.intelligence, state.test_note) if x]
+    sep = "\n\n---\n\n"
+    max_chars = state.config.max_context_chars
+    extras_cost = sum(len(sep) + len(x) for x in extras)
+    bundle_budget = (max(max_chars // 2, max_chars - extras_cost)
+                     if extras else max_chars)
     bundle = build_model_context(
         request_text=state.request.request_text, error=state.error,
         files=state.files, diagnostics=state.diagnostics,
         local_summary=state.ctx.summary() + "\n" + state.screenshot_note,
-        budget_chars=state.config.max_context_chars)
-    # intelligence/test_note are raw disk text (search hits, TODO lines, test
-    # output); redact them like the rest of the bundle before the model call.
-    for extra in (state.intelligence, state.test_note):
-        if extra:
-            bundle = (bundle + "\n\n---\n\n"
-                      + redact_secrets(extra))[:state.config.max_context_chars]
+        budget_chars=bundle_budget)
+    for extra in extras:
+        bundle = (bundle + sep + extra)[:max_chars]
     if state.mode == "explain":
         user_prompt = (bundle + "\n\n---\n\n"
                        "Explain the code above and return ONLY the JSON report. "
