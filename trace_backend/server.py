@@ -65,6 +65,34 @@ _MAX_FINISHED_JOBS = 100
 _MAX_REQUEST_BYTES = 1024 * 1024
 
 
+def _strict_bool(value) -> bool | None:
+    """Parse a boolean-like JSON value, or None when it is not boolean-like."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _dry_run_flag(data: dict, *, default: bool) -> bool | None:
+    """Resolve the ``dry_run`` request flag without truthiness coercion.
+
+    ``bool("false")`` is True and ``bool(None)`` is False, so plain truthiness
+    can silently invert a preview into a destructive operation (or back).
+    Missing field keeps the documented default; malformed values return None so
+    the route can reject them instead of guessing.
+    """
+    if "dry_run" not in data:
+        return default
+    return _strict_bool(data.get("dry_run"))
+
+
 class _Job:
     def __init__(self, inv_id: str, request: InvestigationRequest,
                  prior_report: dict | None = None):
@@ -849,7 +877,10 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
                 if data is None:
                     return
                 project_dir = str(data.get("project_dir") or "").strip() or None
-                dry_run = bool(data.get("dry_run", True))
+                dry_run = _dry_run_flag(data, default=True)
+                if dry_run is None:
+                    return self._send_json(error_envelope(
+                        "bad_request", "dry_run must be a boolean"), 400)
                 result = store.engine.cleanup_backups(project_dir, dry_run=dry_run)
                 return self._send_json(result, 200 if result.get("ok") else 400)
             if path == "/api/v1/open-file":
@@ -958,7 +989,10 @@ def make_handler(store: InvestigationStore, config: TraceConfig):
             data = self._read_json()
             if data is None:
                 return
-            dry_run = bool(data.get("dry_run", False))
+            dry_run = _dry_run_flag(data, default=False)
+            if dry_run is None:
+                return self._send_json(error_envelope(
+                    "bad_request", "dry_run must be a boolean"), 400)
             outcome = store.apply_fix(inv_id, dry_run)
             if outcome is None:
                 job = store.get(inv_id)
