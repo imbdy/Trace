@@ -212,6 +212,8 @@ file" button). Request: `{"dry_run": false}`. Response on success:
   when no diff was proposed, or when the diff cannot be verified against the
   current files (re-run the investigation instead of force-applying).
 - 403 when file edits are disabled (`TRACE_ALLOW_FILE_EDITS=0`).
+- 400 when `dry_run` is present but not boolean-like (for example `null`,
+  `[]`, or `"maybe"`), so malformed input never reaches the file writer.
 - Every overwritten file keeps a `*.trace-bak` backup; `dry_run: true`
   verifies without writing.
 
@@ -253,11 +255,14 @@ Request:
  "dry_run": true}
 ```
 
-- `dry_run` defaults to `true` (list only).
+- `dry_run` defaults to `true` (list only). `false`/`"false"`/`"0"` explicitly
+  request deletion; malformed values (`null`, `[]`, `"maybe"`, …) return 400
+  and leave every backup untouched.
 - Success (200): `{"ok": true, "dry_run": <bool>, "backups": ["app.py.trace-bak", ...], "removed": [...], "warnings": [...]}`.
   `removed` is populated only when `dry_run` is `false`; a partial cleanup
   keeps `ok` truthful and reports per-file warnings.
-- 400 when the project root cannot be identified (nothing listed or removed).
+- 400 when the project root cannot be identified (nothing listed or removed)
+  or when `dry_run` is malformed.
 
 ## POST /api/v1/chat → 200
 
