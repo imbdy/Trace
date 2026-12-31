@@ -491,6 +491,82 @@ class TestApplyFixHttp(unittest.TestCase):
         self.assertEqual(cm.exception.code, 404)
 
 
+class TestDryRunFlag(unittest.TestCase):
+    def _serve(self, root: Path, port: int):
+        import threading
+        import time
+        from trace_backend.server import run_server
+
+        class Stub:
+            def chat(self, messages, **kw):
+                return "{}"
+
+        config = TraceConfig(bind_host="127.0.0.1", bind_port=port,
+                             history_dir=str(root / "journal"))
+        engine = InvestigationEngine(config, ollama=Stub())  # type: ignore[arg-type]
+        server = run_server(config, engine=engine, block=False)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        time.sleep(0.3)
+
+    def _post(self, port: int, path: str, body: dict):
+        import json
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def test_cleanup_malformed_dry_run_never_deletes(self):
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        backup = root / "app.py.trace-bak"
+        backup.write_text("prev\n", encoding="utf-8")
+        self._serve(root, 18799)
+        for bad in (None, [], {}, "", "maybe"):
+            with self.subTest(dry_run=bad):
+                code, body = self._post(
+                    18799, "/api/v1/cleanup-backups",
+                    {"project_dir": str(root), "dry_run": bad})
+                self.assertEqual(code, 400)
+                self.assertEqual(body["error"]["code"], "bad_request")
+        self.assertTrue(backup.is_file(),
+                        "malformed dry_run must never remove backups")
+        code, body = self._post(18799, "/api/v1/cleanup-backups",
+                                {"project_dir": str(root)})
+        self.assertEqual(code, 200)
+        self.assertTrue(body["dry_run"])
+        self.assertTrue(backup.is_file())
+        code, body = self._post(18799, "/api/v1/cleanup-backups",
+                                {"project_dir": str(root), "dry_run": "false"})
+        self.assertEqual(code, 200)
+        self.assertFalse(body["dry_run"])
+        self.assertFalse(backup.exists())
+
+    def test_apply_fix_rejects_malformed_dry_run(self):
+        tmp, root = _project()
+        self.addCleanup(tmp.cleanup)
+        self._serve(root, 18800)
+        for bad in (None, [], "maybe"):
+            with self.subTest(dry_run=bad):
+                code, body = self._post(
+                    18800, "/api/v1/investigations/inv-nope/apply-fix",
+                    {"dry_run": bad})
+                self.assertEqual(code, 400)
+                self.assertEqual(body["error"]["code"], "bad_request")
+        code, _ = self._post(
+            18800, "/api/v1/investigations/inv-nope/apply-fix",
+            {"dry_run": "false"})
+        self.assertEqual(code, 404)
+
+
 if __name__ == "__main__":
     unittest.main()
 
