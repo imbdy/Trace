@@ -122,6 +122,33 @@ class TestResultModel(unittest.TestCase):
         self.assertIn("UNVERIFIED", view.hypotheses[0].verification_note)
         self.assertIn("Verified", view.verified_findings[0].verification_note)
 
+    def test_truthy_non_boolean_trust_flags_are_not_trusted(self):
+        status = self._status()
+        status["report"]["findings"][0]["verified"] = "false"
+        status["report"]["findings"][1]["verified"] = 1
+        status["report"]["recommended_fix"]["diff_verified"] = "false"
+        status["report"]["fix_applied"] = {
+            "applied": "false", "dry_run": "true",
+            "applied_files": ["app.py"], "backup_paths": [], "warnings": []}
+        view = build_result_view(status)
+        self.assertEqual(view.verified_findings, [])
+        self.assertEqual(len(view.hypotheses), 2)
+        self.assertFalse(view.fix_diff_verified)
+        self.assertFalse(view.fix_applied["applied"])
+        self.assertFalse(view.fix_applied["dry_run"])
+
+    def test_real_boolean_trust_flags_still_verified(self):
+        status = self._status()
+        status["report"]["recommended_fix"]["diff_verified"] = True
+        status["report"]["fix_applied"] = {
+            "applied": True, "dry_run": False,
+            "applied_files": ["app.py"], "backup_paths": [], "warnings": []}
+        view = build_result_view(status)
+        self.assertEqual(len(view.verified_findings), 1)
+        self.assertTrue(view.fix_diff_verified)
+        self.assertTrue(view.fix_applied["applied"])
+        self.assertFalse(view.fix_applied["dry_run"])
+
     def test_cancelled_is_banner_not_results(self):
         view = build_result_view({"status": "cancelled"})
         self.assertFalse(view.complete)
