@@ -107,6 +107,14 @@ class TestHistoryJournal(unittest.TestCase):
         self.assertEqual(new["investigation_type"], "debug")
         self.assertEqual(self.journal.list(limit=1), [new])
 
+    def test_verified_count_ignores_truthy_non_booleans(self):
+        payload = _payload("inv-1")
+        payload["report"]["findings"][0]["verified"] = "true"
+        payload["report"]["findings"][1]["verified"] = "false"
+        self.journal.record("inv-1", payload)
+        entry = self.journal.list(limit=10)[0]
+        self.assertEqual(entry["verified_count"], 0)
+
     def test_prune_keeps_only_newest(self):
         for i in range(5):
             self.journal.record(f"inv-{i}", _payload(f"inv-{i}", created_at=1000.0 + i))
