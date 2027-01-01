@@ -125,7 +125,7 @@ def _build(status: dict) -> ResultView:
             end = int(f.get("end_line", 0) or start)
         except (ValueError, TypeError):
             start, end = 0, 0
-        verified = bool(f.get("verified"))
+        verified = f.get("verified") is True
         excerpt = _s(f.get("code_excerpt", ""), 4000)
         fv = FindingView(
             title=_s(f.get("title", "Finding"), 300),
@@ -152,7 +152,12 @@ def _build(status: dict) -> ResultView:
     if not isinstance(rec, dict):
         rec = {}
 
-    fix_applied = report.get("fix_applied")
+    fix_applied_raw = report.get("fix_applied")
+    fix_applied = None
+    if isinstance(fix_applied_raw, dict):
+        fix_applied = dict(fix_applied_raw)
+        fix_applied["applied"] = fix_applied_raw.get("applied") is True
+        fix_applied["dry_run"] = fix_applied_raw.get("dry_run") is True
     return ResultView(
         complete=True,
         status="done",
@@ -168,8 +173,8 @@ def _build(status: dict) -> ResultView:
         fix_description=_s(rec.get("description", "")),
         fix_diff=_s(rec.get("diff", ""), 8000),
         fix_rationale=_s(rec.get("rationale", ""), 2000),
-        fix_diff_verified=bool(rec.get("diff_verified", False)),
-        fix_applied=fix_applied if isinstance(fix_applied, dict) else None,
+        fix_diff_verified=rec.get("diff_verified") is True,
+        fix_applied=fix_applied,
         investigation_type=str(status.get("investigation_type", "debug")
                                or "debug"),
         alternative_hypotheses=[_s(h, 2000) for h in
