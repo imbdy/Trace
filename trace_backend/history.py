@@ -30,7 +30,7 @@ def _summary(payload: dict) -> dict:
     req = payload.get("request") if isinstance(payload.get("request"), dict) else {}
     findings = rep.get("findings") or []
     findings = [f for f in findings if isinstance(f, dict)]
-    verified = sum(1 for f in findings if f.get("verified"))
+    verified = sum(1 for f in findings if f.get("verified") is True)
     return {
         "investigation_id": payload.get("investigation_id", ""),
         "status": payload.get("status", ""),
