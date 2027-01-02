@@ -121,6 +121,8 @@ The gear menu configures the desktop provider. For source runs, the backend and 
 | `TRACE_PYTHON` | `python` | Python executable used by Electron |
 | `TRACE_EDITOR` | unset | Editor command template for open-at-line, e.g. `code --goto {path}:{line}` |
 
+Boolean switches are enabled only by `1`, `true`, `yes`, or `on`. Any other value when the variable is set (including an empty string or a typo) disables the switch; leaving it unset keeps the default shown above.
+
 Useful Electron flags are `--project-dir DIR`, `--backend-port N`,
 `--user-data-dir DIR`, and `--smoke`.
 
