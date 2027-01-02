@@ -72,6 +72,19 @@ def _candidate_env_files() -> list[Path]:
     return out
 
 
+def _env_flag(name: str, *, default: bool) -> bool:
+    """Parse a boolean env switch without fail-open coercion.
+
+    Missing variables keep ``default``. Only explicit affirmatives enable the
+    flag; empty strings, typos and garbage all fail closed to False, so a
+    malformed value can never silently allow writes, tests, or history.
+    """
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 @dataclass(frozen=True)
 class TraceConfig:
     """Runtime configuration. Use :meth:`from_env` in production code."""
@@ -205,16 +218,11 @@ class TraceConfig:
             provider_retry_backoff_s=float(provider_retry_backoff_s),
             bind_host=os.environ.get("TRACE_BIND_HOST", DEFAULT_BIND_HOST),
             bind_port=int(bind_port),
-            history_enabled=os.environ.get("TRACE_HISTORY", "1").strip().lower()
-            not in ("0", "false", "no", "off"),
+            history_enabled=_env_flag("TRACE_HISTORY", default=True),
             history_max_entries=int(history_max_entries),
             history_dir=os.environ.get("TRACE_HISTORY_DIR") or None,
-            allow_file_edits=os.environ.get(
-                "TRACE_ALLOW_FILE_EDITS", "1").strip().lower()
-            not in ("0", "false", "no", "off"),
-            allow_test_execution=os.environ.get(
-                "TRACE_ALLOW_TESTS", "0").strip().lower()
-            in ("1", "true", "yes", "on"),
+            allow_file_edits=_env_flag("TRACE_ALLOW_FILE_EDITS", default=True),
+            allow_test_execution=_env_flag("TRACE_ALLOW_TESTS", default=False),
             max_iterations=int(max_iterations),
             feature_flags=feature_flags,
         )
