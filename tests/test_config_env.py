@@ -81,6 +81,34 @@ class TestConfigEnv(unittest.TestCase):
                     cfg = TraceConfig.from_env()
         self.assertEqual(cfg.max_iterations, 41)
 
+    def test_boolean_env_flags_fail_closed_on_malformed_values(self):
+        cases = [
+            ("TRACE_ALLOW_FILE_EDITS", "allow_file_edits", True),
+            ("TRACE_HISTORY", "history_enabled", True),
+            ("TRACE_ALLOW_TESTS", "allow_test_execution", False),
+        ]
+        for key, attr, default in cases:
+            with self.subTest(key=key, case="default"):
+                with mock.patch("trace_backend.config._candidate_env_files",
+                                return_value=[]):
+                    with mock.patch.dict(os.environ, {}, clear=False):
+                        os.environ.pop(key, None)
+                        cfg = TraceConfig.from_env()
+                self.assertIs(getattr(cfg, attr), default)
+            for bad in ("", "   ", "fasle", "disable", "2"):
+                with self.subTest(key=key, bad=bad):
+                    with mock.patch("trace_backend.config._candidate_env_files",
+                                    return_value=[]):
+                        with mock.patch.dict(os.environ, {key: bad}):
+                            cfg = TraceConfig.from_env()
+                    self.assertFalse(getattr(cfg, attr))
+            with self.subTest(key=key, good="true"):
+                with mock.patch("trace_backend.config._candidate_env_files",
+                                return_value=[]):
+                    with mock.patch.dict(os.environ, {key: " TRUE "}):
+                        cfg = TraceConfig.from_env()
+                self.assertTrue(getattr(cfg, attr))
+
     def test_malformed_numeric_env_vars_raise_readable_errors(self):
         cases = [
             ("TRACE_BIND_PORT", "abc"),
